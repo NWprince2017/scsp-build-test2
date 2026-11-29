@@ -9909,6 +9909,12 @@ namespace
 				manuallyEditedGroupActors.clear();
 			}
 
+			void RememberPresenter(void* presenter) {
+				if (auto* previous = Target(confirmHandle); previous && previous != presenter)
+					ClearGroupDressSnapshots();
+				Remember(confirmHandle, presenter);
+			}
+
 			void SetStatus(std::string message) {
 				Log("[mv-tools] " + message);
 				std::lock_guard lock(queueMutex);
@@ -10753,6 +10759,8 @@ namespace
 
 			void Tick() {
 				try {
+					if (confirmHandle && !Target(confirmHandle) && !groupDressSnapshots.empty())
+						ClearGroupDressSnapshots();
 					if (readToolData.exchange(false)) RefreshToolData();
 					const int cmd = request.exchange(0);
 					if (cmd == 1) ReadPreview();
@@ -13511,7 +13519,7 @@ namespace
 		void LiveMvPresenter_ctor_hook(void* _this, void* a1, void* a2, void* a3, void* mtd) {
 			HOOK_CAST_CALL(void, LiveMvPresenter_ctor)(_this, a1, a2, a3, mtd);
 			g_livePresenter = _this;
-			MvTools::Remember(MvTools::confirmHandle, _this);
+				MvTools::RememberPresenter(_this);
 			Log(std::format("[v42] presenter captured {}", ViewDiag::ptr_str(_this)));
 		}
 
