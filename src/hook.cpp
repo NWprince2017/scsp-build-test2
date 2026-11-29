@@ -9761,14 +9761,19 @@ namespace
 			}
 
 			HOOK_ORIG_TYPE ModernSetup_orig;
+			void ForceRandomAutoCamera(void* owner) {
+				if (!g_randomMvForceAutoCamera.load(std::memory_order_relaxed) || !owner || KlassOf(owner) != modernType) return;
+				const int current = OutfitNumber(owner, "get_Mode");
+				const int normal = static_cast<int>(CameraMode::Normal);
+				if (current == normal) return;
+				OutfitCall(owner, "set_Mode", {reinterpret_cast<Il2CppObject*>(const_cast<int*>(&normal))});
+				Log(std::format("[mv-random] restored automatic camera mode after mode change: {} -> {}",
+					current, OutfitNumber(owner, "get_Mode")));
+			}
+
 			void ModernSetup_hook(void* self, bool portrait, const MethodInfo* method) {
 				HOOK_CAST_CALL(void, ModernSetup)(self, portrait, method);
-				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed)) {
-					int normal = static_cast<int>(CameraMode::Normal);
-					OutfitCall(self, "set_Mode", {reinterpret_cast<Il2CppObject*>(&normal)});
-					Log(std::format("[mv-random] set automatic camera mode={} for random queue",
-						OutfitNumber(self, "get_Mode")));
-				}
+				ForceRandomAutoCamera(self);
 				modernOwner.Register(self);
 			}
 
@@ -9776,6 +9781,7 @@ namespace
 			void ControlUpdate_hook(void* self, const MethodInfo* method) {
 				HOOK_CAST_CALL(void, ControlUpdate)(self, method);
 				void* owner = RunwayDump::ReadPtr(self, "camerawork");
+				ForceRandomAutoCamera(owner);
 				if (owner && KlassOf(owner) == modernType) modernOwner.Register(owner);
 				SplitScreen::SyncControlButtons(self, owner);
 			}
@@ -9847,6 +9853,12 @@ namespace
 			std::array<std::string, 3> outfitSources;
 			using NamedEntries = std::vector<std::pair<int, std::string>>;
 			using GroupList = std::vector<std::tuple<int, std::string, NamedEntries>>;
+			struct GroupDressSnapshot { int actor = 0; void* handle = nullptr; };
+			std::vector<GroupDressSnapshot> groupDressSnapshots;
+			std::unordered_set<int> manuallyEditedGroupActors;
+			constexpr int kSongGroupPj = 1000000001;
+			constexpr int kSongGroupSolo = 1000000002;
+			constexpr int kSongGroupOther = 1000000003;
 			std::shared_ptr<const GroupList> songGroups, idolGroups;
 			std::vector<int> chosenSongs, chosenIdols;
 			struct SavedOutfit { int owner = 0, setId = 0, costumeId = 0; std::string name; };
@@ -9877,6 +9889,25 @@ namespace
 			}
 
 			void* Target(void* handle) { return handle ? il2cpp_gchandle_get_target(handle) : nullptr; }
+
+			int PreviewActor(void* wardrobe) {
+				auto* idol = OutfitCall(wardrobe, "GetPreviewUnitIdol");
+				if (!idol) idol = OutfitCall(wardrobe, "get_PreviewUnitIdol");
+				if (idol) {
+					const int actor = UnitIdol::GetCharaId(reinterpret_cast<managed::UnitIdol*>(idol));
+					if (actor > 0) return actor;
+				}
+				int actor = OutfitNumber(wardrobe, "get_CharacterId");
+				if (actor <= 0) actor = RunwayDump::ReadInt(wardrobe, "CharacterId");
+				return std::max(0, actor);
+			}
+
+			void ClearGroupDressSnapshots() {
+				for (auto& snapshot : groupDressSnapshots)
+					if (snapshot.handle) il2cpp_gchandle_free(std::exchange(snapshot.handle, nullptr));
+				groupDressSnapshots.clear();
+				manuallyEditedGroupActors.clear();
+			}
 
 			void SetStatus(std::string message) {
 				Log("[mv-tools] " + message);
@@ -10081,7 +10112,7 @@ namespace
 				if (CostumeId(copy) != costumeId) { SetStatus("无法保存当前预览服装。"); return; }
 				if (savedCostume) il2cpp_gchandle_free(savedCostume);
 				savedCostume = il2cpp_gchandle_new(copy, false);
-				savedActor = RunwayDump::ReadInt(wardrobe, "CharacterId");
+				savedActor = PreviewActor(wardrobe);
 				{
 					std::lock_guard lock(queueMutex);
 					outfitSources[2] = DescribeOutfit(TryMasterData(), savedActor, costumeId);
@@ -10092,17 +10123,27 @@ namespace
 			void AddPreviewOutfit() {
 				auto* wardrobe = Target(previewHandle);
 				auto* preview = OutfitCall(wardrobe, "get_PreviewCostumeSet");
-				const int actor = RunwayDump::ReadInt(wardrobe, "CharacterId");
-				const int setId = OutfitNumber(preview, "get_Id");
-				const int costumeId = CostumeId(preview);
-				if (actor <= 0 || setId <= 0 || costumeId <= 0) {
-					SetStatus("请在服装预览中先选好一套衣装，再加入随机表。");
+				int actor = PreviewActor(wardrobe);
+				auto* source = preview;
+				int costumeId = CostumeId(source);
+				if (costumeId <= 0 && Target(savedCostume)) {
+					source = static_cast<Il2CppObject*>(Target(savedCostume));
+					costumeId = CostumeId(source);
+					if (actor <= 0) actor = savedActor;
+				}
+				const int setId = OutfitNumber(source, "get_Id");
+				Log(std::format("[mv-tools] add random outfit actor={} set={} costume={} source={}",
+					actor, setId, costumeId, source == preview ? "preview" : "saved preview"));
+				if (actor <= 0 || costumeId <= 0) {
+					SetStatus(std::format("预览服装读取不完整（角色={}，服装={}）。先点“保存当前预览服装”再加入。", actor, costumeId));
 					return;
 				}
 				const auto name = DescribeOutfit(TryMasterData(), actor, costumeId);
 				{
 					std::lock_guard lock(queueMutex);
-					if (std::none_of(savedOutfits.begin(), savedOutfits.end(), [&](const auto& row) { return row.setId == setId; }))
+					if (std::none_of(savedOutfits.begin(), savedOutfits.end(), [&](const auto& row) {
+						return row.owner == actor && row.setId == setId && row.costumeId == costumeId;
+					}))
 						savedOutfits.push_back({actor, setId, costumeId, name});
 				}
 				SetStatus(std::format("已加入随机衣装表：{}", name));
@@ -10130,7 +10171,7 @@ namespace
 					if (!(fields >> row.owner >> row.setId >> row.costumeId)) continue;
 					std::getline(fields, row.name);
 					if (!row.name.empty() && row.name.front() == '\t') row.name.erase(0, 1);
-					if (row.owner > 0 && row.setId > 0 && row.costumeId > 0) rows.push_back(std::move(row));
+					if (row.owner > 0 && row.setId >= 0 && row.costumeId > 0) rows.push_back(std::move(row));
 				}
 				{ std::lock_guard lock(queueMutex); savedOutfits = std::move(rows); }
 				SetStatus(std::format("已从 mv-random-outfits.txt 导入 {} 套衣装。", savedOutfits.size()));
@@ -10156,7 +10197,7 @@ namespace
 				if (fromPreview) {
 					const bool open = CostumeId(livePreview) > 0;
 					source = open ? livePreview : static_cast<Il2CppObject*>(Target(savedCostume));
-					sourceActor = open ? RunwayDump::ReadInt(wardrobe, "CharacterId") : savedActor;
+					sourceActor = open ? PreviewActor(wardrobe) : savedActor;
 				}
 				auto* sourceStatus = OutfitCall(source, "get_Costume");
 				const int sourceId = OutfitNumber(sourceStatus, "get_MstCostumeId");
@@ -10204,29 +10245,75 @@ namespace
 					auto* defaultHair = style ? nullptr : sets.DefaultHairstyle(master, actor);
 					changes.push_back({current, style, defaultHair, costume, actor});
 				}
+				ClearGroupDressSnapshots();
 				for (const auto& change : changes) {
 					if (change.style) OutfitCall(change.outfit, "CopyFrom", {change.style});
 					else if (change.hair) OutfitCall(change.outfit, "set_Hairstyle", {change.hair});
 					OutfitCall(change.outfit, "set_Costume", {change.costume});
 					const int applied = CostumeId(change.outfit);
 					const int wanted = OutfitNumber(change.costume, "get_MstCostumeId");
-					if (applied == wanted) ++changed;
+					if (applied == wanted) {
+						++changed;
+						if (auto* snapshot = CloneSet(change.outfit))
+							groupDressSnapshots.push_back({change.actor, il2cpp_gchandle_new(snapshot, false)});
+					}
 					if (IsCollaborationWardrobeActor(change.actor))
 						Log(std::format("[mv-tools] guest outfit actor={} costume={}/{} hair={}",
 							change.actor, applied, wanted, change.style ? "set" : change.hair ? "default" : "existing"));
 				}
 				if (changed) RefreshFormation(model, unit, presenter);
-				SetStatus(std::format("已给 {} / {} 个其他 MV 站位应用服装。", changed, targetCount));
+				SetStatus(std::format("已给 {} / {} 个其他 MV 站位应用服装；后续微调时会保留其他人的服装。", changed, targetCount));
+			}
+
+			void PreserveGroupDressAfterManualChange(int actor) {
+				if (actor <= 0 || groupDressSnapshots.empty()) return;
+				const bool wasGroupDressed = std::any_of(groupDressSnapshots.begin(), groupDressSnapshots.end(),
+					[&](const auto& snapshot) { return snapshot.actor == actor; });
+				if (!wasGroupDressed) return;
+				manuallyEditedGroupActors.insert(actor);
+				auto* presenter = Target(confirmHandle);
+				auto* model = RunwayDump::ReadPtr(presenter, "model");
+				auto* unit = Unit(model);
+				const auto idols = OutfitList(OutfitCall(unit, "get_Idols"));
+				if (!presenter || !model || !unit || idols.count <= 0) return;
+				int restored = 0;
+				for (const auto& snapshot : groupDressSnapshots) {
+					if (manuallyEditedGroupActors.contains(snapshot.actor)) continue;
+					auto* saved = static_cast<Il2CppObject*>(Target(snapshot.handle));
+					if (!saved) continue;
+					for (int i = 0; i < idols.count; ++i) {
+						auto* idol = static_cast<Il2CppObject*>(il2cpp_symbols::array_get_value(idols.data, i));
+						if (OutfitNumber(idol, "get_CharacterId") != snapshot.actor) continue;
+						auto* current = OutfitCall(idol, "get_CostumeSet");
+						if (!current) break;
+						OutfitCall(current, "CopyFrom", {saved});
+						if (CostumeId(current) == CostumeId(saved)) ++restored;
+						break;
+					}
+				}
+				if (restored) {
+					RefreshFormation(model, unit, presenter);
+					Log(std::format("[mv-tools] preserved group outfits after editing actor={}, restored={}, manual={}",
+						actor, restored, manuallyEditedGroupActors.size()));
+				}
 			}
 
 			int SongGroup(void* song, const std::unordered_map<int, std::string>& unitNames) {
 				const int unit = std::max(0, OutfitNumber(song, "get_MstUnitId"));
-				if (unit == 0) return 0;
-				if (const auto it = unitNames.find(unit); it != unitNames.end() &&
-					(it->second.find("Pj:") != std::string::npos || it->second.find("Pj：") != std::string::npos ||
-					 it->second.find("pefrac") != std::string::npos || it->second.find("PeFrac") != std::string::npos)) return 1;
-				if (Flag(song, "get_IsSongPartsSolo")) return 2;
-				return 3;
+				const auto found = unitNames.find(unit);
+				const std::string name = found == unitNames.end() ? std::string{} : found->second;
+				std::string lower = name;
+				std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				if (lower.find("pj:") != std::string::npos || name.find("Pj：") != std::string::npos ||
+					lower.find("pefrac") != std::string::npos) return kSongGroupPj;
+				if (Flag(song, "get_IsSongPartsSolo")) return kSongGroupSolo;
+				const bool excludedUnit = lower.find("765") != std::string::npos || lower.find("hazuki") != std::string::npos ||
+					name.find("七草") != std::string::npos || name.find("葉月") != std::string::npos || name.find("はづき") != std::string::npos;
+				if (unit > 0 && found != unitNames.end() && !excludedUnit) return unit;
+				// Unit 0 denotes the Shiny Colors all-member catalogue in normal songs.
+				// Song type 100 is a guest/collaboration entry and belongs under other.
+				if (unit == 0 && OutfitNumber(song, "get_MstSongTypeId") != 100) return 0;
+				return kSongGroupOther;
 			}
 
 			int IdolGroup(void* idol, int actor) {
@@ -10259,14 +10346,22 @@ namespace
 				if (labels.empty()) return;
 				const auto groupName = [&](int id, bool song) -> std::string {
 					if (song) {
-						static constexpr const char* categories[]{"全员曲", "Pj：pefrac7ions", "solo", "other"};
-						return categories[std::clamp(id, 0, 3)];
+						if (id == 0) return "ShinyColors（全员曲）";
+						if (id == kSongGroupPj) return "Pj：refrac7ions";
+						if (id == kSongGroupSolo) return "solo";
+						if (id == kSongGroupOther) return "other";
+						if (const auto it = labels.find(id); it != labels.end()) return it->second;
+						return "other";
 					}
 					if (const auto it = labels.find(id); it != labels.end()) return it->second;
 					if (!song && id == -1) return "联动偶像";
 					return "其他偶像";
 				};
 				std::map<int, NamedEntries> perGroupSongs, perGroupIdols;
+				perGroupSongs.try_emplace(0);
+				perGroupSongs.try_emplace(kSongGroupPj);
+				perGroupSongs.try_emplace(kSongGroupSolo);
+				perGroupSongs.try_emplace(kSongGroupOther);
 				const auto music = MusicCatalog(model);
 				std::unordered_set<int> includedSongs;
 				const auto addSong = [&](void* row) {
@@ -10327,7 +10422,7 @@ namespace
 				void* center = idols.count ? il2cpp_symbols::array_get_value(idols.data, 0) : nullptr;
 				const auto centerText = DescribeOutfit(master, OutfitNumber(center, "get_CharacterId"),
 					CostumeId(OutfitCall(center, "get_CostumeSet")));
-				const auto previewText = DescribeOutfit(master, RunwayDump::ReadInt(wardrobe, "CharacterId"),
+				const auto previewText = DescribeOutfit(master, PreviewActor(wardrobe),
 					CostumeId(OutfitCall(wardrobe, "get_PreviewCostumeSet")));
 				std::lock_guard lock(queueMutex);
 				outfitSources[0] = centerText;
@@ -14858,6 +14953,7 @@ namespace
 	}
 
 	void (*fp_CostumeChangeViewModel_Apply)(void* _this);
+	namespace SoloUnlock { namespace MvTools { void PreserveGroupDressAfterManualChange(int actor); } }
 
 	HOOK_ORIG_TYPE Subject_OnNext_orig;
 	void Subject_OnNext_hook(void* _this, void* value, void* mi) {
@@ -14883,6 +14979,11 @@ namespace
 		HOOK_CAST_CALL(void, Subject_OnNext)(_this, value, mi);
 
 		if (!isCostumeChangeViewModel) return;
+		int editedActor = -1;
+		if (method_GetPreviewUnitIdol && method_GetPreviewUnitIdol->methodPointer) {
+			auto* idol = method_GetPreviewUnitIdol->Invoke<managed::UnitIdol*>((Il2CppObject*)value, {});
+			editedActor = UnitIdol::GetCharaId(idol);
+		}
 
 		static MethodInfo* mtd_CostumeChangeViewModel_GetPreviewUnitIdol;
 		static managed::UnitIdol* (*func_CostumeChangeViewModel_GetPreviewUnitIdol)(void* _this, void* mtd);
@@ -14909,6 +15010,8 @@ namespace
 
 			lastSavedCostume = data;
 		}
+
+		SoloUnlock::MvTools::PreserveGroupDressAfterManualChange(editedActor);
 	}
 
 
