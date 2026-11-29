@@ -9856,6 +9856,8 @@ namespace
 			struct GroupDressSnapshot { int actor = 0; void* handle = nullptr; };
 			std::vector<GroupDressSnapshot> groupDressSnapshots;
 			std::unordered_set<int> manuallyEditedGroupActors;
+			int groupDressSongId = 0;
+			ULONGLONG nextGroupDressRestoreAt = 0;
 			constexpr int kSongGroupPj = 1000000001;
 			constexpr int kSongGroupSolo = 1000000002;
 			constexpr int kSongGroupOther = 1000000003;
@@ -9907,12 +9909,27 @@ namespace
 					if (snapshot.handle) il2cpp_gchandle_free(std::exchange(snapshot.handle, nullptr));
 				groupDressSnapshots.clear();
 				manuallyEditedGroupActors.clear();
+				groupDressSongId = 0;
+				nextGroupDressRestoreAt = 0;
 			}
 
+			int PresenterSongId(void* presenter) {
+				auto* model = RunwayDump::ReadPtr(presenter, "model");
+				auto* music = OutfitCall(model, "get_MusicData");
+				return OutfitNumber(OutfitCall(music, "get_Master"), "get_Id");
+			}
+
+			void ApplyGroupDressSnapshots(void* presenter);
+
 			void RememberPresenter(void* presenter) {
-				if (auto* previous = Target(confirmHandle); previous && previous != presenter)
+				const int currentSong = PresenterSongId(presenter);
+				if (!groupDressSnapshots.empty() && groupDressSongId > 0 && currentSong > 0 && currentSong != groupDressSongId)
 					ClearGroupDressSnapshots();
 				Remember(confirmHandle, presenter);
+				if (!groupDressSnapshots.empty()) {
+					nextGroupDressRestoreAt = GetTickCount64();
+					ApplyGroupDressSnapshots(presenter);
+				}
 			}
 
 			void SetStatus(std::string message) {
@@ -9953,6 +9970,42 @@ namespace
 			void RefreshFormation(void* model, void* unit, void* presenter) {
 				OutfitCall(model, "_updateUnit", {static_cast<Il2CppObject*>(unit)});
 				OutfitCall(presenter, "_invokeUpdateUnitListWindow");
+			}
+
+			int CostumeId(void* outfit);
+
+			void ApplyGroupDressSnapshots(void* presenter) {
+				if (!presenter || groupDressSnapshots.empty()) return;
+				const int currentSong = PresenterSongId(presenter);
+				if (groupDressSongId > 0 && currentSong > 0 && currentSong != groupDressSongId) {
+					ClearGroupDressSnapshots();
+					return;
+				}
+				auto* model = RunwayDump::ReadPtr(presenter, "model");
+				auto* unit = Unit(model);
+				const auto idols = OutfitList(OutfitCall(unit, "get_Idols"));
+				if (!model || !unit || idols.count <= 0) return;
+				int restored = 0;
+				for (const auto& snapshot : groupDressSnapshots) {
+					if (manuallyEditedGroupActors.contains(snapshot.actor)) continue;
+					auto* saved = static_cast<Il2CppObject*>(Target(snapshot.handle));
+					if (!saved) continue;
+					for (int i = 0; i < idols.count; ++i) {
+						auto* idol = static_cast<Il2CppObject*>(il2cpp_symbols::array_get_value(idols.data, i));
+						if (OutfitNumber(idol, "get_CharacterId") != snapshot.actor) continue;
+						auto* current = OutfitCall(idol, "get_CostumeSet");
+						if (current && CostumeId(current) != CostumeId(saved)) {
+							OutfitCall(current, "CopyFrom", {saved});
+							if (CostumeId(current) == CostumeId(saved)) ++restored;
+						}
+						break;
+					}
+				}
+				if (restored) {
+					RefreshFormation(model, unit, presenter);
+					Log(std::format("[mv-tools] re-applied group outfit snapshots restored={} manual={}",
+						restored, manuallyEditedGroupActors.size()));
+				}
 			}
 
 			std::string Family(std::string name) {
@@ -10252,6 +10305,7 @@ namespace
 					changes.push_back({current, style, defaultHair, costume, actor});
 				}
 				ClearGroupDressSnapshots();
+				groupDressSongId = PresenterSongId(presenter);
 				for (const auto& change : changes) {
 					if (change.style) OutfitCall(change.outfit, "CopyFrom", {change.style});
 					else if (change.hair) OutfitCall(change.outfit, "set_Hairstyle", {change.hair});
@@ -10278,33 +10332,13 @@ namespace
 				if (!wasGroupDressed) return;
 				manuallyEditedGroupActors.insert(actor);
 				auto* presenter = Target(confirmHandle);
-				auto* model = RunwayDump::ReadPtr(presenter, "model");
-				auto* unit = Unit(model);
-				const auto idols = OutfitList(OutfitCall(unit, "get_Idols"));
-				if (!presenter || !model || !unit || idols.count <= 0) return;
-				int restored = 0;
-				for (const auto& snapshot : groupDressSnapshots) {
-					if (manuallyEditedGroupActors.contains(snapshot.actor)) continue;
-					auto* saved = static_cast<Il2CppObject*>(Target(snapshot.handle));
-					if (!saved) continue;
-					for (int i = 0; i < idols.count; ++i) {
-						auto* idol = static_cast<Il2CppObject*>(il2cpp_symbols::array_get_value(idols.data, i));
-						if (OutfitNumber(idol, "get_CharacterId") != snapshot.actor) continue;
-						auto* current = OutfitCall(idol, "get_CostumeSet");
-						if (!current) break;
-						OutfitCall(current, "CopyFrom", {saved});
-						if (CostumeId(current) == CostumeId(saved)) ++restored;
-						break;
-					}
-				}
-				if (restored) {
-					RefreshFormation(model, unit, presenter);
-					Log(std::format("[mv-tools] preserved group outfits after editing actor={}, restored={}, manual={}",
-						actor, restored, manuallyEditedGroupActors.size()));
-				}
+				nextGroupDressRestoreAt = GetTickCount64();
+				ApplyGroupDressSnapshots(presenter);
+				Log(std::format("[mv-tools] preserved group outfits after editing actor={}, manual={}",
+					actor, manuallyEditedGroupActors.size()));
 			}
 
-			int SongGroup(void* song, const std::unordered_map<int, std::string>& unitNames,
+			int SongGroup(void* song, int unitSize, const std::unordered_map<int, std::string>& unitNames,
 				const std::unordered_map<int, int>& partCharacterCounts) {
 				const int unit = std::max(0, OutfitNumber(song, "get_MstUnitId"));
 				const int songId = OutfitNumber(song, "get_Id");
@@ -10312,8 +10346,12 @@ namespace
 				const std::string name = found == unitNames.end() ? std::string{} : found->second;
 				std::string lower = name;
 				std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-				if (lower.find("pj:") != std::string::npos || name.find("Pj：") != std::string::npos ||
-					lower.find("pefrac") != std::string::npos) return kSongGroupPj;
+				if (lower.find("pj:") != std::string::npos || lower.find("refrac7ions") != std::string::npos ||
+					lower.find("pefrac") != std::string::npos || name.find("Pj：") != std::string::npos ||
+					name.find("PJ：") != std::string::npos) return kSongGroupPj;
+				// MusicData.UnitSize is the actual MV singer count; singleton songs
+				// belong in the solo list even when they have no split-vocal roster row.
+				if (unitSize == 1) return kSongGroupSolo;
 				// The plugin enables IsSongPartsSolo for many multi-member songs.
 				// Use the actual part-character roster to recognize a one-singer solo.
 				if (const auto singers = partCharacterCounts.find(songId);
@@ -10379,27 +10417,33 @@ namespace
 				for (int i = 0; i < songParts.count; ++i) {
 					auto* row = il2cpp_symbols::array_get_value(songParts.data, i);
 					const int songId = OutfitNumber(row, "get_MstSongId");
-					const int count = OutfitList(OutfitCall(row, "get_MstCharacterIdList")).count;
+					auto* characterList = OutfitCall(row, "get_MstCharacterIdList");
+					int count = OutfitList(characterList).count;
+					if (!count) count = OutfitNumber(characterList, "get_Count");
 					if (songId > 0 && count > 0) partCharacterCounts[songId] = count;
 				}
 				std::unordered_set<int> includedSongs;
-				const auto addSong = [&](void* row) {
+				const auto addSong = [&](void* row, int unitSize) {
 					const int id = OutfitNumber(row, "get_Id");
 					if (id <= 0 || includedSongs.contains(id)) return;
 					if (!Flag(row, "get_Is3D") && !Flag(row, "get_Is2D") && String(row, "get_MvScene").empty()) return;
 					auto name = String(row, "get_Name");
 					if (name.empty()) name = String(row, "get_ReadName");
 					if (name.empty()) return;
-					perGroupSongs[SongGroup(row, labels, partCharacterCounts)].emplace_back(id, std::move(name));
+					perGroupSongs[SongGroup(row, unitSize, labels, partCharacterCounts)].emplace_back(id, std::move(name));
 					includedSongs.insert(id);
 				};
 				if (music.empty() && master != lastMaster) {
 					const auto songs = OutfitList(CenterCutSceneTableRows(master, "Songs"));
-					for (int i = 0; i < songs.count; ++i) addSong(il2cpp_symbols::array_get_value(songs.data, i));
+					for (int i = 0; i < songs.count; ++i) {
+						auto* row = il2cpp_symbols::array_get_value(songs.data, i);
+						addSong(row, OutfitNumber(row, "get_UnitSize"));
+					}
 				} else {
 					for (auto* song : music) {
 						auto* masterSong = OutfitCall(song, "get_Master");
-						if (OutfitNumber(song, "get_UnitSize") > 0 || Flag(masterSong, "get_Is2D")) addSong(masterSong);
+						if (OutfitNumber(song, "get_UnitSize") > 0 || Flag(masterSong, "get_Is2D"))
+							addSong(masterSong, OutfitNumber(song, "get_UnitSize"));
 					}
 				}
 				for (int i = 0; i < idols.count; ++i) {
@@ -10422,9 +10466,12 @@ namespace
 				}
 				lastMaster = master;
 				lastMusicModel = music.empty() ? nullptr : model;
-				if (!music.empty())
+				if (!music.empty()) {
 					Log(std::format("[mv-tools] catalog songs={} song groups={} idol groups={}",
 						includedSongs.size(), perGroupSongs.size(), perGroupIdols.size()));
+					for (const auto& [id, items] : perGroupSongs)
+						Log(std::format("[mv-tools] song group id={} count={} name=\"{}\"", id, items.size(), groupName(id, true)));
+				}
 			}
 
 			void RefreshToolData() {
@@ -10636,6 +10683,7 @@ namespace
 				if (!waitingForOverlay) return;
 				waitingForOverlay = false;
 				playingOverlay = self;
+				ClearGroupDressSnapshots();
 			}
 
 			HOOK_ORIG_TYPE Overlay_Dispose_orig;
@@ -10652,6 +10700,31 @@ namespace
 					nextAt = GetTickCount64() + std::max(250, interval * 1000);
 					SetStatus(std::format("Next MV in {} seconds.", interval));
 				}
+			}
+
+			bool StartRandomMvPlayback(void* presenter) {
+				auto* klass = static_cast<Il2CppClass*>(KlassOf(presenter));
+				const auto* invoke = klass ? il2cpp_class_get_method_from_name(klass, "_invokeStartLiveAsync", 1) : nullptr;
+				const auto* start = klass ? il2cpp_class_get_method_from_name(klass, "_startLiveAsync", 2) : nullptr;
+				bool invoked = false;
+				try {
+					if (invoke && invoke->methodPointer) {
+						alignas(16) unsigned char cancellation[32]{};
+						invoke->InvokeAsVoid(static_cast<Il2CppObject*>(presenter),
+							{reinterpret_cast<Il2CppObject*>(cancellation)});
+						invoked = true;
+					}
+					if (start && start->methodPointer) {
+						bool first = false, second = false;
+						start->InvokeAsVoid(static_cast<Il2CppObject*>(presenter),
+							{reinterpret_cast<Il2CppObject*>(&first), reinterpret_cast<Il2CppObject*>(&second)});
+						invoked = true;
+					}
+				}
+				catch (...) { Log("[mv-tools] random MV start invocation threw"); }
+				Log(std::format("[mv-tools] random MV start methods invoke={} start={} invoked={}",
+					invoke && invoke->methodPointer ? 1 : 0, start && start->methodPointer ? 1 : 0, invoked ? 1 : 0));
+				return invoked;
 			}
 
 			void CompleteRandomMv() {
@@ -10753,14 +10826,20 @@ namespace
 				pendingSong = 0;
 				waitingForOverlay = true;
 				overlayDeadline = GetTickCount64() + 20000;
-				uintptr_t cancellation = 0;
-				OutfitCall(presenter, "_invokeStartLiveAsync", {reinterpret_cast<Il2CppObject*>(&cancellation)});
+				if (!StartRandomMvPlayback(presenter)) {
+					waitingForOverlay = false;
+					ResetPlaylist();
+					SetStatus("无法调用游戏的 MV 开始流程；请查看 mv-tools 启动日志。");
+				}
 			}
 
 			void Tick() {
 				try {
-					if (confirmHandle && !Target(confirmHandle) && !groupDressSnapshots.empty())
-						ClearGroupDressSnapshots();
+					const auto now = GetTickCount64();
+					if (!groupDressSnapshots.empty() && now >= nextGroupDressRestoreAt) {
+						ApplyGroupDressSnapshots(Target(confirmHandle));
+						nextGroupDressRestoreAt = now + 150;
+					}
 					if (readToolData.exchange(false)) RefreshToolData();
 					const int cmd = request.exchange(0);
 					if (cmd == 1) ReadPreview();
@@ -13495,6 +13574,7 @@ namespace
 		HOOK_ORIG_TYPE LiveMusicSelectionPresenter_ctor_orig;
 		void LiveMusicSelectionPresenter_ctor_hook(void* _this, void* a1, void* a2, void* a3, void* mtd) {
 			HOOK_CAST_CALL(void, LiveMusicSelectionPresenter_ctor)(_this, a1, a2, a3, mtd);
+			MvTools::ClearGroupDressSnapshots();
 			g_musicSelectionPresenter = _this;
 			MvTools::Remember(MvTools::selectionHandle, _this);
 			Log(std::format("[v53] music selection presenter captured {}", ViewDiag::ptr_str(_this)));
