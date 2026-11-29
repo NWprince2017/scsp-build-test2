@@ -10338,7 +10338,8 @@ namespace
 					actor, manuallyEditedGroupActors.size()));
 			}
 
-			int SongGroup(void* song, int unitSize, const std::unordered_map<int, std::string>& unitNames,
+			int SongGroup(void* song, int unitSize, const std::string& songTypeName,
+				const std::unordered_map<int, std::string>& unitNames,
 				const std::unordered_map<int, int>& partCharacterCounts) {
 				const int unit = std::max(0, OutfitNumber(song, "get_MstUnitId"));
 				const int songId = OutfitNumber(song, "get_Id");
@@ -10346,9 +10347,15 @@ namespace
 				const std::string name = found == unitNames.end() ? std::string{} : found->second;
 				std::string lower = name;
 				std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				std::string lowerType = songTypeName;
+				std::transform(lowerType.begin(), lowerType.end(), lowerType.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 				if (lower.find("pj:") != std::string::npos || lower.find("refrac7ions") != std::string::npos ||
 					lower.find("pefrac") != std::string::npos || name.find("Pj：") != std::string::npos ||
-					name.find("PJ：") != std::string::npos) return kSongGroupPj;
+					name.find("PJ：") != std::string::npos || lowerType.find("refrac7ions") != std::string::npos ||
+					lowerType.find("pj:") != std::string::npos || songTypeName.find("ＰＪ") != std::string::npos)
+					return kSongGroupPj;
+				if (lowerType.find("solo") != std::string::npos || songTypeName.find("ソロ") != std::string::npos)
+					return kSongGroupSolo;
 				// MusicData.UnitSize is the actual MV singer count; singleton songs
 				// belong in the solo list even when they have no split-vocal roster row.
 				if (unitSize == 1) return kSongGroupSolo;
@@ -10359,8 +10366,8 @@ namespace
 				const bool excludedUnit = lower.find("765") != std::string::npos || lower.find("hazuki") != std::string::npos ||
 					name.find("七草") != std::string::npos || name.find("葉月") != std::string::npos || name.find("はづき") != std::string::npos;
 				if (unit > 0 && found != unitNames.end() && !excludedUnit) return unit;
-				// Unit 0 denotes the Shiny Colors all-member catalogue in normal songs.
-				// Song type 100 is a guest/collaboration entry and belongs under other.
+				// Unit 0 denotes Shiny Colors songs. Song type 100 is reserved for
+				// cross-franchise guest entries (for example VOY@GER and Clover).
 				if (unit == 0 && OutfitNumber(song, "get_MstSongTypeId") != 100) return 0;
 				return kSongGroupOther;
 			}
@@ -10420,7 +10427,8 @@ namespace
 					auto* characterList = OutfitCall(row, "get_MstCharacterIdList");
 					int count = OutfitList(characterList).count;
 					if (!count) count = OutfitNumber(characterList, "get_Count");
-					if (songId > 0 && count > 0) partCharacterCounts[songId] = count;
+					if (songId > 0 && count > 0)
+						partCharacterCounts[songId] = std::max(partCharacterCounts[songId], count);
 				}
 				std::unordered_set<int> includedSongs;
 				const auto addSong = [&](void* row, int unitSize) {
@@ -10430,7 +10438,25 @@ namespace
 					auto name = String(row, "get_Name");
 					if (name.empty()) name = String(row, "get_ReadName");
 					if (name.empty()) return;
-					perGroupSongs[SongGroup(row, unitSize, labels, partCharacterCounts)].emplace_back(id, std::move(name));
+					auto* type = OutfitCall(row, "get_SongType");
+					auto typeName = String(type, "get_Name");
+					if (typeName.empty()) typeName = String(type, "get_DisplayName");
+					const int category = SongGroup(row, unitSize, typeName, labels, partCharacterCounts);
+					const int unitId = OutfitNumber(row, "get_MstUnitId");
+					const int songTypeId = OutfitNumber(row, "get_MstSongTypeId");
+					const int rosterCount = partCharacterCounts.contains(id) ? partCharacterCounts.at(id) : 0;
+					auto* songType = OutfitCall(row, "get_SongType");
+					Log(std::format("[mv-tools] song classify id={} unit={} unitName=\"{}\" type={} typeClass={} typeName=\"{}\" seats={} isParts={} partsSolo={} roster={} group={} groupName=\"{}\" name=\"{}\"",
+						id, unitId, labels.contains(unitId) ? labels.at(unitId) : std::string{}, songTypeId,
+						RunwayDump::ClassNameOf(songType) ? RunwayDump::ClassNameOf(songType) : "(null)",
+						typeName, unitSize, Flag(row, "get_IsSongParts") ? 1 : 0,
+						Flag(row, "get_IsSongPartsSolo") ? 1 : 0, rosterCount, category,
+						category == 0 ? "ShinyColors（全员曲）" :
+							category == kSongGroupPj ? "Pj：refrac7ions" :
+							category == kSongGroupSolo ? "solo" :
+							category == kSongGroupOther ? "other" : labels.contains(category) ? labels.at(category) : "?",
+						name));
+					perGroupSongs[category].emplace_back(id, std::move(name));
 					includedSongs.insert(id);
 				};
 				if (music.empty() && master != lastMaster) {
@@ -10453,6 +10479,12 @@ namespace
 					auto name = IdolName(master, actor);
 					if (!name.empty()) perGroupIdols[IdolGroup(idol, actor)].emplace_back(actor, std::move(name));
 				}
+				if (!music.empty()) {
+					Log(std::format("[mv-tools] catalog songs={} song groups={} idol groups={}",
+						includedSongs.size(), perGroupSongs.size(), perGroupIdols.size()));
+					for (const auto& [id, items] : perGroupSongs)
+						Log(std::format("[mv-tools] song group id={} count={} name=\"{}\"", id, items.size(), groupName(id, true)));
+				}
 				const auto makeGroups = [&](auto& entries, bool song) {
 					auto groups = std::make_shared<GroupList>();
 					for (auto& [id, items] : entries)
@@ -10466,12 +10498,6 @@ namespace
 				}
 				lastMaster = master;
 				lastMusicModel = music.empty() ? nullptr : model;
-				if (!music.empty()) {
-					Log(std::format("[mv-tools] catalog songs={} song groups={} idol groups={}",
-						includedSongs.size(), perGroupSongs.size(), perGroupIdols.size()));
-					for (const auto& [id, items] : perGroupSongs)
-						Log(std::format("[mv-tools] song group id={} count={} name=\"{}\"", id, items.size(), groupName(id, true)));
-				}
 			}
 
 			void RefreshToolData() {
@@ -10703,10 +10729,32 @@ namespace
 			}
 
 			bool StartRandomMvPlayback(void* presenter) {
+				// Use the same MV confirmation view event as the visible Start button.
+				// Calling the presenter's async helper directly can return while leaving
+				// the user on the formation preview, especially in the offline flow.
+				void* view = nullptr;
+				auto viewField = FieldOf(KlassOf(presenter), "view");
+				if (presenter && viewField) {
+					try { view = il2cpp_symbols::read_field<void*>(presenter, viewField); }
+					catch (...) { view = nullptr; }
+				}
+				auto* startEvent = OutfitCall(view, "get_OnClickStart");
+				bool buttonClicked = false;
+				if (startEvent) buttonClicked = TryClickUnityButton(startEvent, 0);
+				if (buttonClicked) {
+					Log("[mv-tools] random MV start used confirmation view Start event");
+					return true;
+				}
 				auto* klass = static_cast<Il2CppClass*>(KlassOf(presenter));
-				const auto* invoke = klass ? il2cpp_class_get_method_from_name(klass, "_invokeStartLiveAsync", 1) : nullptr;
-				const auto* start = klass ? il2cpp_class_get_method_from_name(klass, "_startLiveAsync", 2) : nullptr;
-				bool invoked = false;
+				const auto* invoke = g_liveInvoke1 ? g_liveInvoke1 :
+					klass ? il2cpp_class_get_method_from_name(klass, "_invokeStartLiveAsync", 1) : nullptr;
+				auto* buttonsPresenter = static_cast<Il2CppObject*>(g_liveButtonsPresenter);
+				auto* buttonsClass = buttonsPresenter ? static_cast<Il2CppClass*>(KlassOf(buttonsPresenter)) : nullptr;
+				const auto* buttonStart = g_liveStartButtons ? g_liveStartButtons :
+					buttonsClass ? il2cpp_class_get_method_from_name(buttonsClass, "_startLiveAsync", 2) : nullptr;
+				const auto* presenterStart = g_liveStart2 ? g_liveStart2 :
+					klass ? il2cpp_class_get_method_from_name(klass, "_startLiveAsync", 2) : nullptr;
+				bool invoked = false, started = false;
 				try {
 					if (invoke && invoke->methodPointer) {
 						alignas(16) unsigned char cancellation[32]{};
@@ -10714,17 +10762,26 @@ namespace
 							{reinterpret_cast<Il2CppObject*>(cancellation)});
 						invoked = true;
 					}
-					if (start && start->methodPointer) {
+					if (buttonStart && buttonStart->methodPointer && buttonsPresenter) {
 						bool first = false, second = false;
-						start->InvokeAsVoid(static_cast<Il2CppObject*>(presenter),
+						buttonStart->InvokeAsVoid(buttonsPresenter,
 							{reinterpret_cast<Il2CppObject*>(&first), reinterpret_cast<Il2CppObject*>(&second)});
-						invoked = true;
+						started = true;
+					}
+					else if (presenterStart && presenterStart->methodPointer) {
+						bool first = false, second = false;
+						presenterStart->InvokeAsVoid(static_cast<Il2CppObject*>(presenter),
+							{reinterpret_cast<Il2CppObject*>(&first), reinterpret_cast<Il2CppObject*>(&second)});
+						started = true;
 					}
 				}
 				catch (...) { Log("[mv-tools] random MV start invocation threw"); }
-				Log(std::format("[mv-tools] random MV start methods invoke={} start={} invoked={}",
-					invoke && invoke->methodPointer ? 1 : 0, start && start->methodPointer ? 1 : 0, invoked ? 1 : 0));
-				return invoked;
+				Log(std::format("[mv-tools] random MV start fallback event={} invoke={} buttonsStart={} buttonPresenter={} mvStart={} invokeCalled={} startCalled={}",
+					startEvent ? 1 : 0,
+					invoke && invoke->methodPointer ? 1 : 0, buttonStart && buttonStart->methodPointer ? 1 : 0,
+					buttonsPresenter ? 1 : 0, presenterStart && presenterStart->methodPointer ? 1 : 0,
+					invoked ? 1 : 0, started ? 1 : 0));
+				return started;
 			}
 
 			void CompleteRandomMv() {
@@ -13118,6 +13175,7 @@ namespace
 		void* g_titlePresenter = nullptr;
 		MethodInfo* g_titleHomeMethod = nullptr;
 		MethodInfo* g_liveStart2 = nullptr;
+		MethodInfo* g_liveStartButtons = nullptr;
 		MethodInfo* g_liveInvoke1 = nullptr;
 		std::string g_lastLiveCmd;
 
@@ -13344,15 +13402,22 @@ namespace
 		}
 
 		void LiveStart() {
-			void* presenter = g_livePresenter ? g_livePresenter : g_liveButtonsPresenter;
-			if (!presenter) { LiveAck("start failed: presenter=null"); return; }
+			void* presenter = g_livePresenter;
+			void* buttonsPresenter = g_liveButtonsPresenter;
+			if (!presenter && !buttonsPresenter) { LiveAck("start failed: presenter=null"); return; }
 			try {
-				if (g_liveInvoke1) {
+				if (g_liveInvoke1 && presenter) {
 					alignas(16) unsigned char arg[32]{};
 					g_liveInvoke1->InvokeAsVoid((Il2CppObject*)presenter, { (Il2CppObject*)arg });
 					LiveAck("invoke1 invoked");
 				}
-				if (g_liveStart2) {
+				if (g_liveStartButtons && buttonsPresenter) {
+					bool a = false, b = false;
+					g_liveStartButtons->InvokeAsVoid((Il2CppObject*)buttonsPresenter,
+						{ (Il2CppObject*)&a, (Il2CppObject*)&b });
+					LiveAck("button start invoked");
+				}
+				else if (g_liveStart2 && presenter) {
 					bool a = false, b = false;
 					g_liveStart2->InvokeAsVoid((Il2CppObject*)presenter,
 						{ (Il2CppObject*)&a, (Il2CppObject*)&b });
@@ -13360,7 +13425,7 @@ namespace
 				}
 			}
 			catch (...) { LiveAck("start threw"); return; }
-			if (!g_liveInvoke1 && !g_liveStart2) LiveAck("start failed: no method");
+			if (!g_liveInvoke1 && !g_liveStart2 && !g_liveStartButtons) LiveAck("start failed: no method");
 		}
 
 		void LiveOpenMusic() {
@@ -13664,14 +13729,35 @@ namespace
 				(void*)LiveMusicSelectionPresenter_ctor_hook, LiveMusicSelectionPresenter_ctor_orig);
 			capture("PRISM.Adapters.Live", "LiveMVOverlaySequencer", 4,
 				(void*)LiveOverlay_ctor_hook, LiveOverlay_ctor_orig);
-			if (GetFileAttributesA("auto-live.txt") == INVALID_FILE_ATTRIBUTES) {
-				Log("[v42] live auto off (auto-live.txt missing)");
-				return;
-			}
 			auto pk = LiveClass("LiveMvUnitConfirmationPresenter");
 			if (pk) {
 				g_liveStart2 = il2cpp_class_get_method_from_name(pk, "_startLiveAsync", 2);
 				g_liveInvoke1 = il2cpp_class_get_method_from_name(pk, "_invokeStartLiveAsync", 1);
+			}
+			auto up = LiveClass("LiveUnitConfirmationPresenter");
+			if (up) {
+				auto ctor = il2cpp_class_get_method_from_name(up, ".ctor", 3);
+				if (ctor && HookAt("LiveUnitConfirmationPresenter.ctor", (void*)ctor->methodPointer,
+					(void*)LiveUnitPresenter_ctor_hook, LiveUnitPresenter_ctor_orig)) ++installed;
+			}
+			auto ub = LiveClass("LiveUnitConfirmationButtonsPresenter");
+			if (ub) {
+				auto ctor = il2cpp_class_get_method_from_name(ub, ".ctor", 3);
+				if (ctor && HookAt("LiveUnitConfirmationButtonsPresenter.ctor", (void*)ctor->methodPointer,
+					(void*)LiveUnitButtons_ctor_hook, LiveUnitButtons_ctor_orig)) ++installed;
+				g_liveStartButtons = il2cpp_class_get_method_from_name(ub, "_startLiveAsync", 2);
+				if (!g_liveInvoke1) g_liveInvoke1 = il2cpp_class_get_method_from_name(ub, "_invokeStartLiveAsync", 1);
+			}
+			Log(std::format("[v42] start methods mvInvoke={} mvStart={} buttonsStart={} buttonsInstance={}",
+				g_liveInvoke1 && g_liveInvoke1->methodPointer ? 1 : 0,
+				g_liveStart2 && g_liveStart2->methodPointer ? 1 : 0,
+				g_liveStartButtons && g_liveStartButtons->methodPointer ? 1 : 0,
+				g_liveButtonsPresenter ? 1 : 0));
+			if (GetFileAttributesA("auto-live.txt") == INVALID_FILE_ATTRIBUTES) {
+				Log("[v42] live auto off (auto-live.txt missing)");
+				return;
+			}
+			if (pk) {
 				auto logm = [&](const char* n, MethodInfo* m) {
 					if (!m) { Log(std::format("[v42] {} not found", n)); return; }
 					std::string ps;
@@ -13686,18 +13772,6 @@ namespace
 				logm("_invokeStartLiveAsync", g_liveInvoke1);
 			}
 			else Log("[v42] LiveMvUnitConfirmationPresenter class not found");
-			auto up = LiveClass("LiveUnitConfirmationPresenter");
-			if (up) {
-				auto ctor = il2cpp_class_get_method_from_name(up, ".ctor", 3);
-				if (ctor && HookAt("LiveUnitConfirmationPresenter.ctor", (void*)ctor->methodPointer, (void*)LiveUnitPresenter_ctor_hook, LiveUnitPresenter_ctor_orig)) ++installed;
-			}
-			auto ub = LiveClass("LiveUnitConfirmationButtonsPresenter");
-			if (ub) {
-				auto ctor = il2cpp_class_get_method_from_name(ub, ".ctor", 3);
-				if (ctor && HookAt("LiveUnitConfirmationButtonsPresenter.ctor", (void*)ctor->methodPointer, (void*)LiveUnitButtons_ctor_hook, LiveUnitButtons_ctor_orig)) ++installed;
-				if (!g_liveStart2) g_liveStart2 = il2cpp_class_get_method_from_name(ub, "_startLiveAsync", 2);
-				if (!g_liveInvoke1) g_liveInvoke1 = il2cpp_class_get_method_from_name(ub, "_invokeStartLiveAsync", 1);
-			}
 			auto ck = LiveClass("LiveMvUnitEditCarouselViewModel");
 			if (ck) {
 				auto ctor = il2cpp_class_get_method_from_name(ck, ".ctor", 8);
