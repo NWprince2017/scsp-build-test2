@@ -10298,15 +10298,20 @@ namespace
 				}
 			}
 
-			int SongGroup(void* song, const std::unordered_map<int, std::string>& unitNames) {
+			int SongGroup(void* song, const std::unordered_map<int, std::string>& unitNames,
+				const std::unordered_map<int, int>& partCharacterCounts) {
 				const int unit = std::max(0, OutfitNumber(song, "get_MstUnitId"));
+				const int songId = OutfitNumber(song, "get_Id");
 				const auto found = unitNames.find(unit);
 				const std::string name = found == unitNames.end() ? std::string{} : found->second;
 				std::string lower = name;
 				std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 				if (lower.find("pj:") != std::string::npos || name.find("Pj：") != std::string::npos ||
 					lower.find("pefrac") != std::string::npos) return kSongGroupPj;
-				if (Flag(song, "get_IsSongPartsSolo")) return kSongGroupSolo;
+				// The plugin enables IsSongPartsSolo for many multi-member songs.
+				// Use the actual part-character roster to recognize a one-singer solo.
+				if (const auto singers = partCharacterCounts.find(songId);
+					singers != partCharacterCounts.end() && singers->second == 1) return kSongGroupSolo;
 				const bool excludedUnit = lower.find("765") != std::string::npos || lower.find("hazuki") != std::string::npos ||
 					name.find("七草") != std::string::npos || name.find("葉月") != std::string::npos || name.find("はづき") != std::string::npos;
 				if (unit > 0 && found != unitNames.end() && !excludedUnit) return unit;
@@ -10363,6 +10368,14 @@ namespace
 				perGroupSongs.try_emplace(kSongGroupSolo);
 				perGroupSongs.try_emplace(kSongGroupOther);
 				const auto music = MusicCatalog(model);
+				std::unordered_map<int, int> partCharacterCounts;
+				const auto songParts = OutfitList(CenterCutSceneTableRows(master, "SongPartsCharacters"));
+				for (int i = 0; i < songParts.count; ++i) {
+					auto* row = il2cpp_symbols::array_get_value(songParts.data, i);
+					const int songId = OutfitNumber(row, "get_MstSongId");
+					const int count = OutfitList(OutfitCall(row, "get_MstCharacterIdList")).count;
+					if (songId > 0 && count > 0) partCharacterCounts[songId] = count;
+				}
 				std::unordered_set<int> includedSongs;
 				const auto addSong = [&](void* row) {
 					const int id = OutfitNumber(row, "get_Id");
@@ -10371,7 +10384,7 @@ namespace
 					auto name = String(row, "get_Name");
 					if (name.empty()) name = String(row, "get_ReadName");
 					if (name.empty()) return;
-					perGroupSongs[SongGroup(row, labels)].emplace_back(id, std::move(name));
+					perGroupSongs[SongGroup(row, labels, partCharacterCounts)].emplace_back(id, std::move(name));
 					includedSongs.insert(id);
 				};
 				if (music.empty() && master != lastMaster) {
