@@ -9841,6 +9841,12 @@ namespace
 			}
 		}
 
+		extern void* g_liveButtonsPresenter;
+		extern MethodInfo* g_liveStart2;
+		extern MethodInfo* g_liveStartButtons;
+		extern MethodInfo* g_liveInvoke1;
+		bool TryClickUnityButton(void* obj, int depth);
+
 		namespace MvTools {
 			void* confirmHandle = nullptr;
 			void* previewHandle = nullptr;
