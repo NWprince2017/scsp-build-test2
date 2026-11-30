@@ -9869,7 +9869,7 @@ namespace
 			constexpr int kSongGroupOther = 1000000003;
 			std::shared_ptr<const GroupList> songGroups, idolGroups;
 			std::vector<int> chosenSongs, chosenIdols;
-			struct SavedOutfit { int owner = 0, setId = 0, costumeId = 0; std::string name; };
+			struct SavedOutfit { int owner = 0, setId = 0, costumeId = 0; std::string name; void* costumeHandle = nullptr; };
 			std::vector<SavedOutfit> savedOutfits;
 			std::atomic_bool readToolData{false};
 			int songKinds = 7, songPolicy = 0, requestedCount = 3, requestedInterval = 5;
@@ -10161,6 +10161,28 @@ namespace
 				return OutfitNumber(OutfitCall(outfit, "get_Costume"), "get_MstCostumeId");
 			}
 
+			Il2CppObject* SavedCostumeStatus(const SavedOutfit& saved, const Sets& sets, void* master) {
+				auto* status = static_cast<Il2CppObject*>(Target(saved.costumeHandle));
+				if (OutfitNumber(status, "get_MstCostumeId") == saved.costumeId) return status;
+				if (saved.setId > 0) {
+					auto* set = sets.Get(saved.setId);
+					status = OutfitCall(set, "get_Costume");
+					if (OutfitNumber(status, "get_MstCostumeId") == saved.costumeId) return status;
+				}
+				auto* masterCostume = static_cast<Il2CppObject*>(FindWardrobeMasterRow(
+					CenterCutSceneTableRows(master, "Costumes"), saved.costumeId));
+				if (!masterCostume) return nullptr;
+				const auto family = Family(String(masterCostume, "get_Name"));
+				auto* ownedSet = family.empty() ? nullptr : sets.Match(saved.owner, family, masterCostume);
+				status = OutfitCall(ownedSet, "get_Costume");
+				return OutfitNumber(status, "get_MstCostumeId") == saved.costumeId ? status : nullptr;
+			}
+
+			void ReleaseSavedOutfitHandles(std::vector<SavedOutfit>& rows) {
+				for (auto& row : rows)
+					if (row.costumeHandle) il2cpp_gchandle_free(std::exchange(row.costumeHandle, nullptr));
+			}
+
 			std::string IdolName(void* master, int actor) {
 				void* row = FindWardrobeMasterRow(CenterCutSceneTableRows(master, "CharacterInfos"), actor);
 				auto name = String(row, "get_Name");
@@ -10209,19 +10231,27 @@ namespace
 					if (actor <= 0) actor = savedActor;
 				}
 				const int setId = OutfitNumber(source, "get_Id");
+				auto* previewStatus = OutfitCall(source, "get_Costume");
+				void* costumeHandle = OutfitNumber(previewStatus, "get_MstCostumeId") == costumeId
+					? reinterpret_cast<void*>(il2cpp_gchandle_new(previewStatus, false)) : nullptr;
 				Log(std::format("[mv-tools] add random outfit actor={} set={} costume={} source={}",
 					actor, setId, costumeId, source == preview ? "preview" : "saved preview"));
 				if (actor <= 0 || costumeId <= 0) {
+					if (costumeHandle) il2cpp_gchandle_free(costumeHandle);
 					SetStatus(std::format("预览服装读取不完整（角色={}，服装={}）。先点“保存当前预览服装”再加入。", actor, costumeId));
 					return;
 				}
 				const auto name = DescribeOutfit(TryMasterData(), actor, costumeId);
 				{
 					std::lock_guard lock(queueMutex);
-					if (std::none_of(savedOutfits.begin(), savedOutfits.end(), [&](const auto& row) {
+					auto existing = std::find_if(savedOutfits.begin(), savedOutfits.end(), [&](const auto& row) {
 						return row.owner == actor && row.setId == setId && row.costumeId == costumeId;
-					}))
-						savedOutfits.push_back({actor, setId, costumeId, name});
+					});
+					if (existing == savedOutfits.end()) savedOutfits.push_back({actor, setId, costumeId, name, costumeHandle});
+					else {
+						if (existing->costumeHandle) il2cpp_gchandle_free(existing->costumeHandle);
+						existing->costumeHandle = costumeHandle;
+					}
 				}
 				SetStatus(std::format("已加入随机衣装表：{}", name));
 			}
@@ -10250,13 +10280,17 @@ namespace
 					if (!row.name.empty() && row.name.front() == '\t') row.name.erase(0, 1);
 					if (row.owner > 0 && row.setId >= 0 && row.costumeId > 0) rows.push_back(std::move(row));
 				}
-				{ std::lock_guard lock(queueMutex); savedOutfits = std::move(rows); }
+				{ std::lock_guard lock(queueMutex); ReleaseSavedOutfitHandles(savedOutfits); savedOutfits = std::move(rows); }
 				SetStatus(std::format("已从 mv-random-outfits.txt 导入 {} 套衣装。", savedOutfits.size()));
 			}
 
 			void RemoveRandomOutfit(int index) {
 				std::lock_guard lock(queueMutex);
-				if (index >= 0 && index < static_cast<int>(savedOutfits.size())) savedOutfits.erase(savedOutfits.begin() + index);
+				if (index >= 0 && index < static_cast<int>(savedOutfits.size())) {
+					auto& row = savedOutfits[index];
+					if (row.costumeHandle) il2cpp_gchandle_free(std::exchange(row.costumeHandle, nullptr));
+					savedOutfits.erase(savedOutfits.begin() + index);
+				}
 			}
 
 			void GroupDress(int flags) {
@@ -10847,6 +10881,35 @@ namespace
 				std::vector<SavedOutfit> outfitPool;
 				{ std::lock_guard lock(queueMutex); outfitMode = randomOutfitMode; hairMode = randomHairMode;
 					preferSong = preferSongOutfit; outfitPool = savedOutfits; }
+				struct ResolvedOutfit {
+					SavedOutfit saved;
+					Il2CppObject* status = nullptr;
+					Il2CppObject* master = nullptr;
+					std::string family;
+				};
+				std::vector<ResolvedOutfit> usableOutfits;
+				auto* masterData = TryMasterData();
+				for (const auto& saved : outfitPool) {
+					auto* status = SavedCostumeStatus(saved, sets, masterData);
+					auto* masterCostume = static_cast<Il2CppObject*>(FindWardrobeMasterRow(
+						CenterCutSceneTableRows(masterData, "Costumes"), saved.costumeId));
+					if (!status || !masterCostume || !Flag(masterCostume, "get_IsWearableLive")) {
+						Log(std::format("[mv-tools] skipped unresolved random outfit owner={} set={} costume={} runtimeStatus={} masterRow={}",
+							saved.owner, saved.setId, saved.costumeId, status != nullptr, masterCostume != nullptr));
+						continue;
+					}
+					const auto family = Family(String(masterCostume, "get_Name"));
+					if (family.empty()) {
+						Log(std::format("[mv-tools] skipped random outfit with no family owner={} costume={}", saved.owner, saved.costumeId));
+						continue;
+					}
+					usableOutfits.push_back({saved, status, masterCostume, family});
+					Log(std::format("[mv-tools] resolved random outfit owner={} set={} costume={} statusClass={} family=\"{}\"",
+						saved.owner, saved.setId, saved.costumeId,
+						RunwayDump::ClassNameOf(status) ? RunwayDump::ClassNameOf(status) : "(null)", family));
+				}
+				Log(std::format("[mv-tools] random outfit pool entries={} usable={} mode={} hairMode={} preferSong={}",
+					outfitPool.size(), usableOutfits.size(), outfitMode, hairMode, preferSong));
 				static std::mt19937 outfitRandom(std::random_device{}());
 				int sharedOutfit = -1;
 				std::vector<Il2CppObject*> lineup;
@@ -10855,8 +10918,6 @@ namespace
 					int actor = pendingActors[i % pendingActors.size()];
 					auto* original = preferSong ? OriginalForActor(TryMasterData(), pendingSong, actor, sets) : nullptr;
 					auto* baseOutfit = sets.Default(actor);
-					if (!baseOutfit && IsCollaborationWardrobeActor(actor) && !outfitPool.empty())
-						baseOutfit = sets.Get(outfitPool.front().setId);
 					if (!baseOutfit && IsCollaborationWardrobeActor(actor)) {
 						baseOutfit = sets.BorrowableDefault(actor);
 						if (baseOutfit) Log(std::format("[mv-tools] borrowed default costume for collaboration idol {}", actor));
@@ -10873,31 +10934,42 @@ namespace
 						OutfitCall(outfit, "CopyFrom", {original});
 						appliedSong = OutfitNumber(OutfitCall(outfit, "get_Costume"), "get_MstCharacterInfoId") == actor;
 					}
-					if (!appliedSong && !outfitPool.empty()) {
-						int pick = 0;
+					if (!appliedSong && !usableOutfits.empty()) {
+						size_t pick = 0;
 						if (outfitMode == 0 || sharedOutfit < 0) {
-						pick = std::uniform_int_distribution<int>(0, static_cast<int>(outfitPool.size()) - 1)(outfitRandom);
-						if (outfitMode != 0) sharedOutfit = pick;
-						else if (i == 0) sharedOutfit = pick;
-						else if (outfitMode == 1) pick = sharedOutfit;
-					} else pick = sharedOutfit;
-						const auto& saved = outfitPool[std::clamp(pick, 0, static_cast<int>(outfitPool.size()) - 1)];
-						auto* savedSet = sets.Get(saved.setId);
-						auto* sourceCostume = OutfitCall(savedSet, "get_Costume");
-						if (OutfitNumber(sourceCostume, "get_MstCostumeId") != saved.costumeId)
-							sourceCostume = static_cast<Il2CppObject*>(FindWardrobeMasterRow(
-								CenterCutSceneTableRows(TryMasterData(), "Costumes"), saved.costumeId));
-						const auto family = Family(String(sourceCostume, "get_Name"));
-						auto* own = family.empty() ? nullptr : sets.Match(actor, family, sourceCostume);
-						auto* defaultSet = sets.Default(actor);
+							pick = std::uniform_int_distribution<size_t>(0, usableOutfits.size() - 1)(outfitRandom);
+							if (outfitMode != 0) sharedOutfit = static_cast<int>(pick);
+						} else pick = static_cast<size_t>(sharedOutfit);
+						const auto& source = usableOutfits[std::min(pick, usableOutfits.size() - 1)];
+						const auto& saved = source.saved;
+						auto* savedSet = saved.setId > 0 ? sets.Get(saved.setId) : nullptr;
+						auto* own = sets.Match(actor, source.family, source.master);
+						auto* ownCostume = OutfitCall(own, "get_Costume");
+					auto* defaultSet = sets.Default(actor);
 						if (hairMode == 0 && own) OutfitCall(outfit, "CopyFrom", {own});
 						else if (hairMode == 1 && defaultSet) OutfitCall(outfit, "CopyFrom", {defaultSet});
 						else if (hairMode == 0 && saved.owner == actor && savedSet) OutfitCall(outfit, "CopyFrom", {savedSet});
-						Il2CppObject* costume = sourceCostume;
-						if (outfitMode == 2 && own) costume = OutfitCall(own, "get_Costume");
-						if (costume) OutfitCall(outfit, "set_Costume", {costume});
+
+						Il2CppObject* costume = source.status;
+						const bool borrowAllowed = saved.owner == actor || CanBorrow(source.status, actor, source.family);
+						if (outfitMode == 2 && ownCostume) costume = ownCostume;
+						else if (!borrowAllowed) costume = ownCostume;
+						if (costume) {
+							OutfitCall(outfit, "set_Costume", {costume});
+							const int wanted = OutfitNumber(costume, "get_MstCostumeId");
+						const int applied = CostumeId(outfit);
+						if (applied != wanted)
+							Log(std::format("[mv-tools] random outfit assignment mismatch actor={} sourceOwner={} wanted={} applied={}",
+								actor, saved.owner, wanted, applied));
+						else
+							Log(std::format("[mv-tools] random outfit applied actor={} sourceOwner={} costume={} borrowed={} mode={}",
+								actor, saved.owner, applied, actor != saved.owner && costume == source.status, outfitMode));
+						} else {
+							Log(std::format("[mv-tools] random outfit not wearable here actor={} sourceOwner={} costume={} keptDefault=1",
+								actor, saved.owner, saved.costumeId));
+						}
 						if (hairMode == 1 && !defaultSet) {
-							auto* hair = sets.DefaultHairstyle(TryMasterData(), actor);
+							auto* hair = sets.DefaultHairstyle(masterData, actor);
 							if (hair) OutfitCall(outfit, "set_Hairstyle", {hair});
 						}
 					}
@@ -10943,7 +11015,7 @@ namespace
 					else if (cmd == 4) AddPreviewOutfit();
 					else if (cmd == 5) SaveRandomOutfits();
 					else if (cmd == 6) LoadRandomOutfits();
-					else if (cmd == 7) { { std::lock_guard lock(queueMutex); savedOutfits.clear(); } SetStatus("已清空随机衣装表。"); }
+					else if (cmd == 7) { { std::lock_guard lock(queueMutex); ReleaseSavedOutfitHandles(savedOutfits); savedOutfits.clear(); } SetStatus("已清空随机衣装表。"); }
 					else if (cmd >= 2000) RemoveRandomOutfit(cmd - 2000);
 					else if (cmd >= 16) GroupDress(cmd - 16);
 					if (nextAt && GetTickCount64() >= nextAt) OpenNextFormation();
