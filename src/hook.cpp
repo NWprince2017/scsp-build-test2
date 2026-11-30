@@ -9761,14 +9761,44 @@ namespace
 			}
 
 			HOOK_ORIG_TYPE ModernSetup_orig;
+			HOOK_ORIG_TYPE ModernSetMode_orig;
+			bool IsModernCameraOwner(void* owner) {
+				if (!owner) return false;
+				const auto* klass = KlassOf(owner);
+				if (klass && klass == modernType) return true;
+				const auto* name = RunwayDump::ClassNameOf(owner);
+				return name && std::string_view(name).find("MvSceneCamerawork") != std::string_view::npos;
+			}
 			void ForceRandomAutoCamera(void* owner) {
-				if (!g_randomMvForceAutoCamera.load(std::memory_order_relaxed) || !owner || KlassOf(owner) != modernType) return;
+				if (!g_randomMvForceAutoCamera.load(std::memory_order_relaxed) || !IsModernCameraOwner(owner)) return;
 				const int current = OutfitNumber(owner, "get_Mode");
 				const int normal = static_cast<int>(CameraMode::Normal);
 				if (current == normal) return;
 				OutfitCall(owner, "set_Mode", {reinterpret_cast<Il2CppObject*>(const_cast<int*>(&normal))});
-				Log(std::format("[mv-random] restored automatic camera mode after mode change: {} -> {}",
-					current, OutfitNumber(owner, "get_Mode")));
+				int applied = OutfitNumber(owner, "get_Mode");
+				if (applied != normal) {
+					auto* klass = KlassOf(owner);
+					auto* field = FieldOf(klass, "<Mode>k__BackingField");
+					if (!field) field = FieldOf(klass, "Mode");
+					if (!field) field = FieldOf(klass, "mode");
+					if (field) {
+						il2cpp_field_set_value(owner, field, const_cast<int*>(&normal));
+						applied = OutfitNumber(owner, "get_Mode");
+					}
+				}
+				static int lastUnforcedMode = -1;
+				if (lastUnforcedMode != current) {
+					Log(std::format("[mv-random] forced automatic camera mode {} -> {} (owner={})",
+						current, applied, ViewDiag::ptr_str(owner)));
+					lastUnforcedMode = current;
+				}
+			}
+			void ModernSetMode_hook(void* self, int mode, const MethodInfo* method) {
+				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed) && IsModernCameraOwner(self) &&
+					mode != static_cast<int>(CameraMode::Normal)) {
+					mode = static_cast<int>(CameraMode::Normal);
+				}
+				HOOK_CAST_CALL(void, ModernSetMode)(self, mode, method);
 			}
 
 			void ModernSetup_hook(void* self, bool portrait, const MethodInfo* method) {
@@ -9782,7 +9812,7 @@ namespace
 				HOOK_CAST_CALL(void, ControlUpdate)(self, method);
 				void* owner = RunwayDump::ReadPtr(self, "camerawork");
 				ForceRandomAutoCamera(owner);
-				if (owner && KlassOf(owner) == modernType) modernOwner.Register(owner);
+				if (IsModernCameraOwner(owner)) modernOwner.Register(owner);
 				SplitScreen::SyncControlButtons(self, owner);
 			}
 
@@ -9829,6 +9859,10 @@ namespace
 				if (exit) SplitScreen::Install();
 				constexpr const char* mv = "PRISM.Interactions.MV";
 				modernType = ViewDiag::find_class_anywhere(mv, "MvSceneCamerawork");
+				const bool setup = hook(mv, "MvSceneCamerawork", "Setup", 1, (void*)ModernSetup_hook, ModernSetup_orig);
+				const bool setMode = hook(mv, "MvSceneCamerawork", "set_Mode", 1, (void*)ModernSetMode_hook, ModernSetMode_orig);
+				Log(std::format("[mv-random] automatic camera hooks setup={} setMode={} class={}",
+					setup, setMode, modernType ? 1 : 0));
 				const bool control = hook("PRISM.Interactions.Live", "LiveMVCameraControlView", "Update", 0, (void*)ControlUpdate_hook, ControlUpdate_orig);
 				const auto brain = ViewDiag::find_class_anywhere("Cinemachine", "CinemachineBrain");
 				if (!brain) return;
@@ -9836,7 +9870,6 @@ namespace
 				if (!getOutputCamera || !getOutputCamera->methodPointer) return;
 				const bool output = hook("Cinemachine", "CinemachineBrain", "PushStateToUnityCamera", 1, (void*)BrainPush_hook, BrainPush_orig);
 				if (!output) return;
-				const bool setup = hook(mv, "MvSceneCamerawork", "Setup", 1, (void*)ModernSetup_hook, ModernSetup_orig);
 				Log(std::format("[focus-framing] output camera hooks cinemachine={} setup={} controls={}", output, setup, control));
 			}
 		}
@@ -9873,7 +9906,7 @@ namespace
 			std::vector<SavedOutfit> savedOutfits;
 			std::atomic_bool readToolData{false};
 			int songKinds = 7, songPolicy = 0, requestedCount = 3, requestedInterval = 5;
-			int randomOutfitMode = 0, randomHairMode = 0;
+			int randomOutfitMode = 0, randomOutfitWearMode = 0, randomHairMode = 0;
 			bool preferSongOutfit = false;
 			int pendingSong = 0, pendingMode = 0;
 			std::vector<int> pendingActors;
@@ -9890,7 +9923,7 @@ namespace
 			void* playingOverlay = nullptr;
 			bool waitingForOverlay = false;
 			bool startFallbackAttempted = false;
-			ULONGLONG nextAt = 0, overlayDeadline = 0, pendingStartAfter = 0, startFallbackAt = 0;
+			ULONGLONG nextAt = 0, overlayDeadline = 0, pendingSince = 0, confirmationReadySince = 0, startFallbackAt = 0;
 
 			void Remember(void*& handle, void* value) {
 				if (handle) il2cpp_gchandle_free(std::exchange(handle, nullptr));
@@ -10641,7 +10674,8 @@ namespace
 				playingOverlay = nullptr;
 				waitingForOverlay = false;
 				startFallbackAttempted = false;
-				pendingStartAfter = 0;
+				pendingSince = 0;
+				confirmationReadySince = 0;
 				startFallbackAt = 0;
 				g_randomMvStartSong = 0;
 				g_randomMvForceAutoCamera.store(false, std::memory_order_relaxed);
@@ -10664,7 +10698,8 @@ namespace
 				pendingMode = entry.mode;
 				pendingActors = entry.actors;
 				pendingUntil = GetTickCount64() + 12000;
-				pendingStartAfter = GetTickCount64() + 5000;
+				pendingSince = GetTickCount64();
+				confirmationReadySince = 0;
 				nextAt = 0;
 				auto* connectorType = il2cpp_type_get_object(il2cpp_class_get_type(connector));
 				reinterpret_cast<void(*)(void*, Il2CppReflectionType*, bool, void*, int)>(
@@ -10861,10 +10896,33 @@ namespace
 				void* presenter = Target(confirmHandle);
 				void* model = RunwayDump::ReadPtr(presenter, "model");
 				auto* music = OutfitCall(model, "get_MusicData");
-				if (OutfitNumber(OutfitCall(music, "get_Master"), "get_Id") != pendingSong) return;
+				if (OutfitNumber(OutfitCall(music, "get_Master"), "get_Id") != pendingSong) {
+					confirmationReadySince = 0;
+					return;
+				}
 				auto* canPlay = RunwayDump::ReadPtr(model, "CanPlay");
-				if (canPlay && !Flag(canPlay, "get_Value")) return;
-				if (GetTickCount64() < pendingStartAfter) return;
+				if (canPlay && !Flag(canPlay, "get_Value")) {
+					confirmationReadySince = 0;
+					return;
+				}
+				void* view = nullptr;
+				auto viewField = FieldOf(KlassOf(presenter), "view");
+				if (presenter && viewField) {
+					try { view = il2cpp_symbols::read_field<void*>(presenter, viewField); }
+					catch (...) { view = nullptr; }
+				}
+				if (!view || !OutfitCall(view, "get_OnClickStart")) {
+					confirmationReadySince = 0;
+					return;
+				}
+				const auto readyAt = GetTickCount64();
+				if (!confirmationReadySince) {
+					confirmationReadySince = readyAt;
+					Log(std::format("[mv-tools] confirmation ready song={} elapsed={}ms; waiting for stable view",
+						pendingSong, readyAt - pendingSince));
+					return;
+				}
+				if (readyAt - confirmationReadySince < 250) return;
 				void* unit = Unit(model);
 				auto* managedIds = OutfitCall(unit, "get_Idols");
 				const auto idols = OutfitList(managedIds);
@@ -10876,10 +10934,10 @@ namespace
 					SetStatus("The random formation could not be prepared.");
 					return;
 				}
-				int outfitMode = 0, hairMode = 0;
+				int selectionMode = 0, outfitWearMode = 0, hairMode = 0;
 				bool preferSong = false;
 				std::vector<SavedOutfit> outfitPool;
-				{ std::lock_guard lock(queueMutex); outfitMode = randomOutfitMode; hairMode = randomHairMode;
+				{ std::lock_guard lock(queueMutex); selectionMode = randomOutfitMode; outfitWearMode = randomOutfitWearMode; hairMode = randomHairMode;
 					preferSong = preferSongOutfit; outfitPool = savedOutfits; }
 				struct ResolvedOutfit {
 					SavedOutfit saved;
@@ -10908,10 +10966,12 @@ namespace
 						saved.owner, saved.setId, saved.costumeId,
 						RunwayDump::ClassNameOf(status) ? RunwayDump::ClassNameOf(status) : "(null)", family));
 				}
-				Log(std::format("[mv-tools] random outfit pool entries={} usable={} mode={} hairMode={} preferSong={}",
-					outfitPool.size(), usableOutfits.size(), outfitMode, hairMode, preferSong));
+				Log(std::format("[mv-tools] random outfit pool entries={} usable={} selectionMode={} wearMode={} hairMode={} preferSong={}",
+					outfitPool.size(), usableOutfits.size(), selectionMode, outfitWearMode, hairMode, preferSong));
 				static std::mt19937 outfitRandom(std::random_device{}());
 				int sharedOutfit = -1;
+				if (selectionMode == 1 && !usableOutfits.empty())
+					sharedOutfit = static_cast<int>(std::uniform_int_distribution<size_t>(0, usableOutfits.size() - 1)(outfitRandom));
 				std::vector<Il2CppObject*> lineup;
 				for (int i = 0; i < idols.count; ++i) {
 					bool owned = true;
@@ -10933,42 +10993,51 @@ namespace
 					if (original && OutfitNumber(OutfitCall(original, "get_Costume"), "get_MstCharacterInfoId") == actor) {
 						OutfitCall(outfit, "CopyFrom", {original});
 						appliedSong = OutfitNumber(OutfitCall(outfit, "get_Costume"), "get_MstCharacterInfoId") == actor;
+						if (appliedSong && hairMode == 1) {
+							auto* defaultStyle = sets.Default(actor);
+							if (!defaultStyle && IsCollaborationWardrobeActor(actor)) defaultStyle = sets.BorrowableDefault(actor);
+							if (defaultStyle) OutfitCall(outfit, "CopyFrom", {defaultStyle});
+							else if (auto* hair = sets.DefaultHairstyle(masterData, actor)) OutfitCall(outfit, "set_Hairstyle", {hair});
+							// Restore the song costume after CopyFrom supplies the default styling.
+							OutfitCall(outfit, "set_Costume", {OutfitCall(original, "get_Costume")});
+						}
 					}
 					if (!appliedSong && !usableOutfits.empty()) {
 						size_t pick = 0;
-						if (outfitMode == 0 || sharedOutfit < 0) {
+						if (selectionMode == 0 || sharedOutfit < 0) {
 							pick = std::uniform_int_distribution<size_t>(0, usableOutfits.size() - 1)(outfitRandom);
-							if (outfitMode != 0) sharedOutfit = static_cast<int>(pick);
+							if (selectionMode != 0) sharedOutfit = static_cast<int>(pick);
 						} else pick = static_cast<size_t>(sharedOutfit);
 						const auto& source = usableOutfits[std::min(pick, usableOutfits.size() - 1)];
 						const auto& saved = source.saved;
 						auto* savedSet = saved.setId > 0 ? sets.Get(saved.setId) : nullptr;
 						auto* own = sets.Match(actor, source.family, source.master);
 						auto* ownCostume = OutfitCall(own, "get_Costume");
-					auto* defaultSet = sets.Default(actor);
+						auto* defaultStyle = sets.Default(actor);
+						if (!defaultStyle && IsCollaborationWardrobeActor(actor)) defaultStyle = sets.BorrowableDefault(actor);
 						if (hairMode == 0 && own) OutfitCall(outfit, "CopyFrom", {own});
-						else if (hairMode == 1 && defaultSet) OutfitCall(outfit, "CopyFrom", {defaultSet});
 						else if (hairMode == 0 && saved.owner == actor && savedSet) OutfitCall(outfit, "CopyFrom", {savedSet});
+						else if (defaultStyle) OutfitCall(outfit, "CopyFrom", {defaultStyle});
 
-						Il2CppObject* costume = source.status;
 						const bool borrowAllowed = saved.owner == actor || CanBorrow(source.status, actor, source.family);
-						if (outfitMode == 2 && ownCostume) costume = ownCostume;
-						else if (!borrowAllowed) costume = ownCostume;
+						Il2CppObject* costume = nullptr;
+						if (outfitWearMode == 0) costume = ownCostume ? ownCostume : (borrowAllowed ? source.status : nullptr);
+						else costume = borrowAllowed ? source.status : ownCostume;
 						if (costume) {
 							OutfitCall(outfit, "set_Costume", {costume});
 							const int wanted = OutfitNumber(costume, "get_MstCostumeId");
-						const int applied = CostumeId(outfit);
-						if (applied != wanted)
-							Log(std::format("[mv-tools] random outfit assignment mismatch actor={} sourceOwner={} wanted={} applied={}",
-								actor, saved.owner, wanted, applied));
-						else
-							Log(std::format("[mv-tools] random outfit applied actor={} sourceOwner={} costume={} borrowed={} mode={}",
-								actor, saved.owner, applied, actor != saved.owner && costume == source.status, outfitMode));
+							const int applied = CostumeId(outfit);
+							if (applied != wanted)
+								Log(std::format("[mv-tools] random outfit assignment mismatch actor={} sourceOwner={} wanted={} applied={}",
+									actor, saved.owner, wanted, applied));
+							else
+								Log(std::format("[mv-tools] random outfit applied actor={} sourceOwner={} costume={} borrowed={} wearMode={}",
+									actor, saved.owner, applied, actor != saved.owner && costume == source.status, outfitWearMode));
 						} else {
 							Log(std::format("[mv-tools] random outfit not wearable here actor={} sourceOwner={} costume={} keptDefault=1",
 								actor, saved.owner, saved.costumeId));
 						}
-						if (hairMode == 1 && !defaultSet) {
+						if (!defaultStyle) {
 							auto* hair = sets.DefaultHairstyle(masterData, actor);
 							if (hair) OutfitCall(outfit, "set_Hairstyle", {hair});
 						}
@@ -10991,6 +11060,8 @@ namespace
 				g_randomMvForceAutoCamera.store(true, std::memory_order_relaxed);
 				g_randomMvStartUntil = GetTickCount64() + 8000;
 				pendingSong = 0;
+				pendingSince = 0;
+				confirmationReadySince = 0;
 				waitingForOverlay = true;
 				overlayDeadline = GetTickCount64() + 20000;
 				if (!StartRandomMvPlayback(presenter)) {
@@ -16360,7 +16431,7 @@ void RequestMvFormationTool(int action) {
 }
 
 void RequestRandomMv(std::vector<int> songs, std::vector<int> actors, int kinds, int policy,
-	int count, int interval, bool preferSongOutfit, int outfitMode, int hairMode) {
+	int count, int interval, bool preferSongOutfit, int outfitSelectionMode, int outfitWearMode, int hairMode) {
 	std::lock_guard lock(SoloUnlock::MvTools::queueMutex);
 	SoloUnlock::MvTools::chosenSongs = std::move(songs);
 	SoloUnlock::MvTools::chosenIdols = std::move(actors);
@@ -16369,7 +16440,8 @@ void RequestRandomMv(std::vector<int> songs, std::vector<int> actors, int kinds,
 	SoloUnlock::MvTools::requestedCount = count;
 	SoloUnlock::MvTools::requestedInterval = interval;
 	SoloUnlock::MvTools::preferSongOutfit = preferSongOutfit;
-	SoloUnlock::MvTools::randomOutfitMode = outfitMode;
+	SoloUnlock::MvTools::randomOutfitMode = outfitSelectionMode;
+	SoloUnlock::MvTools::randomOutfitWearMode = outfitWearMode;
 	SoloUnlock::MvTools::randomHairMode = hairMode;
 	SoloUnlock::MvTools::request.store(2);
 }

@@ -59,7 +59,7 @@ extern void ResetMvNormalFocusFraming();
 extern void RequestMvFormationTool(int action);
 extern void RequestMvOutfitTable(int action);
 extern void RequestRandomMv(std::vector<int> songs, std::vector<int> actors, int kinds, int policy,
-	int count, int interval, bool preferSongOutfit, int outfitMode, int hairMode);
+	int count, int interval, bool preferSongOutfit, int outfitSelectionMode, int outfitWearMode, int hairMode);
 extern std::string GetMvFormationToolStatus();
 extern std::array<std::string, 3> GetMvOutfitSources();
 using MvPlaylistEntries = std::vector<std::pair<int, std::string>>;
@@ -889,9 +889,10 @@ namespace SCGUILoop {
 					ImGui::InputInt("每首间隔（秒）", &interval);
 					static bool preferSongOutfit = false;
 					ImGui::Checkbox("优先使用乐曲 MV 原始服装", &preferSongOutfit);
-					static int outfitMode = 0, randomHairMode = 0;
-					ImGui::Combo("随机衣装方式", &outfitMode, "全随机\0和首位保持一致\0同名服装（本人优先）\0");
-					ImGui::Combo("发型与配饰", &randomHairMode, "使用服装配套搭配\0使用本人默认搭配\0");
+					static int outfitSelectionMode = 0, outfitWearMode = 0, randomHairMode = 0;
+					ImGui::Combo("衣装抽选", &outfitSelectionMode, "每人从列表独立随机\0全员跟随首位的列表衣装\0");
+					ImGui::Combo("列表衣装穿法", &outfitWearMode, "本人同名服装优先\0优先借穿列表原款\0");
+					ImGui::Combo("发型与配饰", &randomHairMode, "优先使用同名服装搭配\0使用本人默认发型与配饰\0");
 					ImGui::Separator();
 					if (ImGui::Button("把当前预览服装加入随机表")) RequestMvOutfitTable(4);
 					ImGui::SameLine(); if (ImGui::Button("导入 TXT")) RequestMvOutfitTable(6);
@@ -908,7 +909,7 @@ namespace SCGUILoop {
 					if (ImGui::Button("开始随机播放"))
 						RequestRandomMv(std::move(selectedSongs), std::move(selectedIdols),
 							(partsSongs ? 1 : 0) | (ordinarySongs ? 2 : 0) | (twoDimensional ? 4 : 0),
-							policy, count, interval, preferSongOutfit, outfitMode, randomHairMode);
+							policy, count, interval, preferSongOutfit, outfitSelectionMode, outfitWearMode, randomHairMode);
 					ImGui::SameLine();
 					if (ImGui::Button("停止队列")) RequestMvFormationTool(3);
 					const auto status = GetMvFormationToolStatus();
