@@ -9889,7 +9889,8 @@ namespace
 			int interval = 5;
 			void* playingOverlay = nullptr;
 			bool waitingForOverlay = false;
-			ULONGLONG nextAt = 0, overlayDeadline = 0;
+			bool startFallbackAttempted = false;
+			ULONGLONG nextAt = 0, overlayDeadline = 0, pendingStartAfter = 0, startFallbackAt = 0;
 
 			void Remember(void*& handle, void* value) {
 				if (handle) il2cpp_gchandle_free(std::exchange(handle, nullptr));
@@ -10605,6 +10606,9 @@ namespace
 				pendingSong = 0;
 				playingOverlay = nullptr;
 				waitingForOverlay = false;
+				startFallbackAttempted = false;
+				pendingStartAfter = 0;
+				startFallbackAt = 0;
 				g_randomMvStartSong = 0;
 				g_randomMvForceAutoCamera.store(false, std::memory_order_relaxed);
 			}
@@ -10626,6 +10630,7 @@ namespace
 				pendingMode = entry.mode;
 				pendingActors = entry.actors;
 				pendingUntil = GetTickCount64() + 12000;
+				pendingStartAfter = GetTickCount64() + 5000;
 				nextAt = 0;
 				auto* connectorType = il2cpp_type_get_object(il2cpp_class_get_type(connector));
 				reinterpret_cast<void(*)(void*, Il2CppReflectionType*, bool, void*, int)>(
@@ -10732,6 +10737,7 @@ namespace
 				if (!waitingForOverlay) return;
 				waitingForOverlay = false;
 				playingOverlay = self;
+				startFallbackAt = 0;
 				ClearGroupDressSnapshots();
 				Log(std::format("[mv-tools] random MV overlay confirmed song={} track={}/{}",
 					g_randomMvStartSong, nextTrack, playlist.size()));
@@ -10767,7 +10773,9 @@ namespace
 				bool buttonClicked = false;
 				if (startEvent) buttonClicked = TryClickUnityButton(startEvent, 0);
 				if (buttonClicked) {
-					Log("[mv-tools] random MV start used confirmation view Start event");
+					Log(std::format("[mv-tools] random MV start used confirmation view Start event song={}", g_randomMvStartSong));
+					startFallbackAt = GetTickCount64() + 5000;
+					startFallbackAttempted = false;
 					return true;
 				}
 				auto* klass = static_cast<Il2CppClass*>(KlassOf(presenter));
@@ -10822,6 +10830,7 @@ namespace
 				if (OutfitNumber(OutfitCall(music, "get_Master"), "get_Id") != pendingSong) return;
 				auto* canPlay = RunwayDump::ReadPtr(model, "CanPlay");
 				if (canPlay && !Flag(canPlay, "get_Value")) return;
+				if (GetTickCount64() < pendingStartAfter) return;
 				void* unit = Unit(model);
 				auto* managedIds = OutfitCall(unit, "get_Idols");
 				const auto idols = OutfitList(managedIds);
@@ -10938,6 +10947,22 @@ namespace
 					else if (cmd >= 2000) RemoveRandomOutfit(cmd - 2000);
 					else if (cmd >= 16) GroupDress(cmd - 16);
 					if (nextAt && GetTickCount64() >= nextAt) OpenNextFormation();
+					if (waitingForOverlay && !startFallbackAttempted && startFallbackAt && now >= startFallbackAt) {
+						startFallbackAttempted = true;
+						startFallbackAt = 0;
+						void* presenter = Target(confirmHandle);
+						auto* klass = static_cast<Il2CppClass*>(KlassOf(presenter));
+						const auto* invoke = g_liveInvoke1 ? g_liveInvoke1 :
+							klass ? il2cpp_class_get_method_from_name(klass, "_invokeStartLiveAsync", 1) : nullptr;
+						if (presenter && invoke && invoke->methodPointer) {
+							try {
+								alignas(16) unsigned char cancellation[32]{};
+								invoke->InvokeAsVoid(static_cast<Il2CppObject*>(presenter),
+									{reinterpret_cast<Il2CppObject*>(cancellation)});
+								Log(std::format("[mv-tools] delayed presenter start fallback invoked song={}", g_randomMvStartSong));
+							} catch (...) { Log("[mv-tools] delayed presenter start fallback threw"); }
+						} else Log("[mv-tools] delayed presenter start fallback unavailable");
+					}
 					if (waitingForOverlay && GetTickCount64() >= overlayDeadline) {
 						Log(std::format("[mv-tools] random MV start timed out song={} track={}/{}",
 							g_randomMvStartSong, nextTrack, playlist.size()));
