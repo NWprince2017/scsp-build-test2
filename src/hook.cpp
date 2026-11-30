@@ -10059,6 +10059,17 @@ namespace
 					return Get(best);
 				}
 
+				Il2CppObject* BorrowableDefault(int excludedActor) const {
+					// Collaboration idols have no native costume set. Borrow a wearable
+					// default outfit from a regular SC idol so their MV lineup can still
+					// be constructed when the saved random-outfit list is empty.
+					for (int actor = 1; actor <= 28; ++actor) {
+						if (actor == excludedActor) continue;
+						if (auto* candidate = Default(actor)) return candidate;
+					}
+					return nullptr;
+				}
+
 				Il2CppObject* DefaultHairstyle(void* master, int actor) const {
 					const auto hairstyles = OutfitList(CenterCutSceneTableRows(master, "Hairstyles"));
 					for (int i = 0; i < hairstyles.count; ++i) {
@@ -10349,6 +10360,12 @@ namespace
 				const std::unordered_map<int, int>& partCharacterCounts) {
 				const int unit = std::max(0, OutfitNumber(song, "get_MstUnitId"));
 				const int songId = OutfitNumber(song, "get_Id");
+				const int songTypeId = OutfitNumber(song, "get_MstSongTypeId");
+				// The runtime does not expose a localized name for MstSongType.
+				// Numeric master IDs are authoritative: 30 is PJ/refrac7ions and
+				// 50 is a solo track, even when its MV has a five-person lineup.
+				if (songTypeId == 30) return kSongGroupPj;
+				if (songTypeId == 50) return kSongGroupSolo;
 				const auto found = unitNames.find(unit);
 				const std::string name = found == unitNames.end() ? std::string{} : found->second;
 				std::string lower = name;
@@ -10716,6 +10733,8 @@ namespace
 				waitingForOverlay = false;
 				playingOverlay = self;
 				ClearGroupDressSnapshots();
+				Log(std::format("[mv-tools] random MV overlay confirmed song={} track={}/{}",
+					g_randomMvStartSong, nextTrack, playlist.size()));
 			}
 
 			HOOK_ORIG_TYPE Overlay_Dispose_orig;
@@ -10829,6 +10848,10 @@ namespace
 					auto* baseOutfit = sets.Default(actor);
 					if (!baseOutfit && IsCollaborationWardrobeActor(actor) && !outfitPool.empty())
 						baseOutfit = sets.Get(outfitPool.front().setId);
+					if (!baseOutfit && IsCollaborationWardrobeActor(actor)) {
+						baseOutfit = sets.BorrowableDefault(actor);
+						if (baseOutfit) Log(std::format("[mv-tools] borrowed default costume for collaboration idol {}", actor));
+					}
 					if (!baseOutfit) baseOutfit = OutfitCall(il2cpp_symbols::array_get_value(idols.data, i), "get_CostumeSet");
 					auto* outfit = CloneSet(static_cast<Il2CppObject*>(baseOutfit));
 					if (!outfit) {
@@ -10916,6 +10939,8 @@ namespace
 					else if (cmd >= 16) GroupDress(cmd - 16);
 					if (nextAt && GetTickCount64() >= nextAt) OpenNextFormation();
 					if (waitingForOverlay && GetTickCount64() >= overlayDeadline) {
+						Log(std::format("[mv-tools] random MV start timed out song={} track={}/{}",
+							g_randomMvStartSong, nextTrack, playlist.size()));
 						ResetPlaylist();
 						SetStatus("The MV playback did not start.");
 					}
