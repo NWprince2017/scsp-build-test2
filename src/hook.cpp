@@ -10771,6 +10771,7 @@ namespace
 					const bool hasParts = !is2D && Flag(master, "get_IsSongParts");
 					const bool is3D = Flag(master, "get_Is3D") || !String(master, "get_MvScene").empty();
 					if (is2D ? !(kinds & 4) : hasParts ? !(kinds & 1) : !(kinds & 2)) continue;
+					if (partsMode == 1 && !hasParts) continue;
 					if (!is2D && !is3D) continue;
 					if (seats <= 0 && !is2D) continue;
 					std::vector<int> singers;
@@ -16504,7 +16505,7 @@ std::shared_ptr<const SoloUnlock::MvTools::GroupList> GetMvPlaylistGroups(
 		hasSelectedPartSong = true;
 		allowed.insert(found->second.begin(), found->second.end());
 	}
-	if (!hasSelectedPartSong) return idolGroups;
+	if (!hasSelectedPartSong || allowed.empty()) return idolGroups;
 	auto filtered = std::make_shared<GroupList>();
 	for (const auto& [groupId, groupName, items] : *idolGroups) {
 		NamedEntries singers;
