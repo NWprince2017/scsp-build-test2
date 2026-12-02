@@ -10800,18 +10800,25 @@ namespace
 						std::move(singers), std::move(roster)});
 					seen.insert(id);
 				}
+				int playCount = count;
 				if (static_cast<int>(candidates.size()) < count) {
-					if (partsMode == 1 && (kinds & 1))
-						SetStatus(std::format("仅全员分唱模式下，所选歌曲与所选偶像中有 {} 首符合且支持全员分唱；当前要求 {} 首。", candidates.size(), count));
-					else
+					if (partsMode == 1 && (kinds & 1)) {
+						if (candidates.empty()) {
+							SetStatus("仅全员分唱模式下，没有同时满足角色音轨和站位人数的歌曲。");
+							return;
+						}
+						playCount = static_cast<int>(candidates.size());
+						Log(std::format("[mv-tools] full-parts queue reduced from {} to {} eligible songs", count, playCount));
+					} else {
 						SetStatus(std::format("符合条件的歌曲有 {} 首，当前要求 {} 首不重复歌曲。", candidates.size(), count));
-					return;
+						return;
+					}
 				}
 				ResetPlaylist();
 				interval = gap;
 				static std::mt19937 random(std::random_device{}());
 				std::shuffle(candidates.begin(), candidates.end(), random);
-				for (int i = 0; i < count; ++i) {
+				for (int i = 0; i < playCount; ++i) {
 					const auto& choice = candidates[i];
 					auto lineup = choice.hasParts && choice.mode == 1 ? choice.singers :
 						(!choice.hasParts && !choice.is2D && policy == 0 ? choice.roster : actorIds);
