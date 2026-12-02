@@ -9793,6 +9793,30 @@ namespace
 					lastUnforcedMode = current;
 				}
 			}
+			void ForceRandomAutoLegacyCamera(void* owner) {
+				if (!g_randomMvForceAutoCamera.load(std::memory_order_relaxed) || !owner) return;
+				const int current = RunwayDump::ReadInt(owner, "Mode");
+				const int normal = static_cast<int>(CameraMode::Normal);
+				if (current == normal) return;
+				OutfitCall(owner, "set_Mode", {reinterpret_cast<Il2CppObject*>(const_cast<int*>(&normal))});
+				int applied = RunwayDump::ReadInt(owner, "Mode");
+				if (applied != normal) {
+					auto* klass = KlassOf(owner);
+					auto* field = FieldOf(klass, "<Mode>k__BackingField");
+					if (!field) field = FieldOf(klass, "Mode");
+					if (!field) field = FieldOf(klass, "mode");
+					if (field) {
+						il2cpp_field_set_value(owner, field, const_cast<int*>(&normal));
+						applied = RunwayDump::ReadInt(owner, "Mode");
+					}
+				}
+				static int lastLoggedMode = -1;
+				if (lastLoggedMode != current) {
+					Log(std::format("[mv-random] forced legacy automatic camera mode {} -> {} scene=\"{}\" owner={}",
+						current, applied, g_lastMvSceneName, ViewDiag::ptr_str(owner)));
+					lastLoggedMode = current;
+				}
+			}
 			void ModernSetMode_hook(void* self, int mode, const MethodInfo* method) {
 				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed) && IsModernCameraOwner(self) &&
 					mode != static_cast<int>(CameraMode::Normal)) {
@@ -12408,6 +12432,7 @@ namespace
 
 			HOOK_ORIG_TYPE LegacyApply_orig;
 			void LegacyApply_hook(void* self, float time, const MethodInfo* method) {
+				FocusFraming::ForceRandomAutoLegacyCamera(self);
 				FocusFraming::RestoreLegacy(self);
 				bool reset = false;
 				if (RunwayDump::ReadInt(self, "Mode") == static_cast<int>(FocusFraming::CameraMode::Focus) &&
