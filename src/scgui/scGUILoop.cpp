@@ -58,13 +58,14 @@ extern void SetMvNormalFocusFraming(float yaw, float pitch, float roll, float ho
 extern void ResetMvNormalFocusFraming();
 extern void RequestMvFormationTool(int action);
 extern void RequestMvOutfitTable(int action);
-extern void RequestRandomMv(std::vector<int> songs, std::vector<int> actors, int kinds, int policy,
+extern void RequestRandomMv(std::vector<int> songs, std::vector<int> actors, int kinds, int policy, int partsMode,
 	int count, int interval, bool preferSongOutfit, int outfitSelectionMode, int outfitWearMode, int hairMode);
 extern std::string GetMvFormationToolStatus();
 extern std::array<std::string, 3> GetMvOutfitSources();
 using MvPlaylistEntries = std::vector<std::pair<int, std::string>>;
 using MvPlaylistGroups = std::vector<std::tuple<int, std::string, MvPlaylistEntries>>;
-extern std::shared_ptr<const MvPlaylistGroups> GetMvPlaylistGroups(bool songs);
+extern std::shared_ptr<const MvPlaylistGroups> GetMvPlaylistGroups(
+	bool songs, const std::vector<int>& selectedSongs, bool filterToPartSingers);
 extern std::vector<std::pair<int, std::string>> GetMvSavedOutfits();
 
 
@@ -832,11 +833,16 @@ namespace SCGUILoop {
 
 				if (ImGui::TreeNode("随机歌曲")) {
 					static std::unordered_map<int, bool> songs, idols;
-					const auto groupPicker = [](const char* label, bool isSong, auto& checked) {
+					static int policy = 0, partsSingerMode = 0, count = 3, interval = 5;
+					static bool partsSongs = true, ordinarySongs = true, twoDimensional = true;
+					std::vector<int> selectedSongs;
+					const auto groupPicker = [](const char* label, bool isSong, auto& checked,
+						const std::vector<int>& songsForFilter, bool filterParts) {
 						std::vector<int> selected;
-						const auto groups = GetMvPlaylistGroups(isSong);
+						const auto groups = GetMvPlaylistGroups(isSong, songsForFilter, filterParts);
 						if (!groups || groups->empty()) {
-							ImGui::TextDisabled("%s", isSong ? "打开 MV 歌曲列表后可选歌曲" : "正在读取偶像");
+							ImGui::TextDisabled("%s", isSong ? "打开 MV 歌曲列表后可选歌曲" :
+								(filterParts ? "所选歌曲目前没有可选的分唱角色" : "正在读取偶像"));
 							return selected;
 						}
 						if (ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -876,14 +882,15 @@ namespace SCGUILoop {
 								if (checked.try_emplace(id, true).first->second) selected.push_back(id);
 						return selected;
 					};
-					auto selectedSongs = groupPicker("歌曲", true, songs);
-					auto selectedIdols = groupPicker("偶像", false, idols);
-					static int policy = 0, count = 3, interval = 5;
-					static bool partsSongs = true, ordinarySongs = true, twoDimensional = true;
+					const std::vector<int> noSongFilter;
+					selectedSongs = groupPicker("歌曲", true, songs, noSongFilter, false);
 					ImGui::TextUnformatted("加入歌曲类型");
 					ImGui::SameLine(); ImGui::Checkbox("有分唱", &partsSongs);
 					ImGui::SameLine(); ImGui::Checkbox("无分唱", &ordinarySongs);
 					ImGui::SameLine(); ImGui::Checkbox("2D MV", &twoDimensional);
+					ImGui::Combo("分唱模式", &partsSingerMode, "可以首位独唱\0仅全员分唱\0");
+					auto selectedIdols = groupPicker("偶像", false, idols, selectedSongs,
+						partsSongs && partsSingerMode == 1);
 					ImGui::Combo("人员不足时", &policy, "按人员条件筛选\0不限制（分唱优先）\0");
 					ImGui::InputInt("不重复歌曲数量", &count);
 					ImGui::InputInt("每首间隔（秒）", &interval);
@@ -909,7 +916,8 @@ namespace SCGUILoop {
 					if (ImGui::Button("开始随机播放"))
 						RequestRandomMv(std::move(selectedSongs), std::move(selectedIdols),
 							(partsSongs ? 1 : 0) | (ordinarySongs ? 2 : 0) | (twoDimensional ? 4 : 0),
-							policy, count, interval, preferSongOutfit, outfitSelectionMode, outfitWearMode, randomHairMode);
+							policy, partsSingerMode, count, interval, preferSongOutfit,
+							outfitSelectionMode, outfitWearMode, randomHairMode);
 					ImGui::SameLine();
 					if (ImGui::Button("停止队列")) RequestMvFormationTool(3);
 					const auto status = GetMvFormationToolStatus();

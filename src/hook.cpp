@@ -9901,11 +9901,12 @@ namespace
 			constexpr int kSongGroupSolo = 1000000002;
 			constexpr int kSongGroupOther = 1000000003;
 			std::shared_ptr<const GroupList> songGroups, idolGroups;
+			std::unordered_map<int, std::vector<int>> partSingersBySong;
 			std::vector<int> chosenSongs, chosenIdols;
 			struct SavedOutfit { int owner = 0, setId = 0, costumeId = 0; std::string name; void* costumeHandle = nullptr; };
 			std::vector<SavedOutfit> savedOutfits;
 			std::atomic_bool readToolData{false};
-			int songKinds = 7, songPolicy = 0, requestedCount = 3, requestedInterval = 5;
+			int songKinds = 7, songPolicy = 0, randomPartsMode = 0, requestedCount = 3, requestedInterval = 5;
 			int randomOutfitMode = 0, randomOutfitWearMode = 0, randomHairMode = 0;
 			bool preferSongOutfit = false;
 			int pendingSong = 0, pendingMode = 0;
@@ -10473,6 +10474,7 @@ namespace
 			}
 
 			std::vector<Il2CppObject*> MusicCatalog(void* model);
+			bool HasVoice(void* music, int song, int actor);
 
 			void RefreshGroupLists(void* master) {
 				static void* lastMaster = nullptr;
@@ -10511,6 +10513,7 @@ namespace
 				perGroupSongs.try_emplace(kSongGroupOther);
 				const auto music = MusicCatalog(model);
 				std::unordered_map<int, int> partCharacterCounts;
+				std::unordered_map<int, std::vector<int>> availablePartSingers;
 				const auto songParts = OutfitList(CenterCutSceneTableRows(master, "SongPartsCharacters"));
 				for (int i = 0; i < songParts.count; ++i) {
 					auto* row = il2cpp_symbols::array_get_value(songParts.data, i);
@@ -10518,8 +10521,22 @@ namespace
 					auto* characterList = OutfitCall(row, "get_MstCharacterIdList");
 					int count = OutfitList(characterList).count;
 					if (!count) count = OutfitNumber(characterList, "get_Count");
+					if (songId > 0) availablePartSingers.try_emplace(songId);
 					if (songId > 0 && count > 0)
 						partCharacterCounts[songId] = std::max(partCharacterCounts[songId], count);
+				}
+				for (auto* liveMusic : music) {
+					auto* liveMaster = OutfitCall(liveMusic, "get_Master");
+					const int songId = OutfitNumber(liveMaster, "get_Id");
+					if (songId <= 0 || Flag(liveMaster, "get_Is2D") || !Flag(liveMaster, "get_IsSongParts")) continue;
+					auto& singers = availablePartSingers[songId];
+					for (int j = 0; j < idols.count; ++j) {
+						auto* idol = il2cpp_symbols::array_get_value(idols.data, j);
+						const int actor = OutfitNumber(idol, "get_Id");
+						if (SupportedActor(actor) && HasVoice(liveMusic, songId, actor)) singers.push_back(actor);
+					}
+					std::sort(singers.begin(), singers.end());
+					singers.erase(std::unique(singers.begin(), singers.end()), singers.end());
 				}
 				std::unordered_set<int> includedSongs;
 				const auto addSong = [&](void* row, int unitSize) {
@@ -10586,6 +10603,7 @@ namespace
 					std::lock_guard lock(queueMutex);
 					if (!music.empty() || master != lastMaster) songGroups = makeGroups(perGroupSongs, true);
 					idolGroups = makeGroups(perGroupIdols, false);
+					partSingersBySong = std::move(availablePartSingers);
 				}
 				lastMaster = master;
 				lastMusicModel = music.empty() ? nullptr : model;
@@ -10709,11 +10727,11 @@ namespace
 
 			void ChooseRandomMv() {
 				std::vector<int> songIds, selectedIdols;
-				int kinds, policy, count, gap;
+				int kinds, policy, partsMode, count, gap;
 				{
 					std::lock_guard lock(queueMutex);
 					songIds = chosenSongs; selectedIdols = chosenIdols; kinds = songKinds; policy = songPolicy;
-					count = requestedCount; gap = requestedInterval;
+					partsMode = randomPartsMode; count = requestedCount; gap = requestedInterval;
 				}
 				if (count < 1 || count > 300 || gap < 0 || gap > 3600) {
 					SetStatus("歌曲数量须为 1–300，播放间隔须为 0–3600 秒。");
@@ -10769,13 +10787,23 @@ namespace
 						if (roster.empty() && !policy) continue;
 					}
 					if (hasParts && singers.empty() && !policy) continue;
+					if (hasParts && partsMode == 1 &&
+						(static_cast<int>(singers.size()) != static_cast<int>(actorIds.size()) ||
+						 static_cast<int>(singers.size()) < seats)) {
+						Log(std::format("[mv-tools] skip full-parts song={} selectedActors={} supportedSelected={} seats={}",
+							id, actorIds.size(), singers.size(), seats));
+						continue;
+					}
 					const int playMode = hasParts ? (static_cast<int>(singers.size()) >= seats ? 1 : 2) : 0;
 					candidates.push_back({music, id, playMode, std::max(1, seats), hasParts, is2D,
 						std::move(singers), std::move(roster)});
 					seen.insert(id);
 				}
 				if (static_cast<int>(candidates.size()) < count) {
-					SetStatus(std::format("符合条件的歌曲有 {} 首，当前要求 {} 首不重复歌曲。", candidates.size(), count));
+					if (partsMode == 1 && (kinds & 1))
+						SetStatus(std::format("仅全员分唱模式下，所选歌曲与所选偶像中有 {} 首符合且支持全员分唱；当前要求 {} 首。", candidates.size(), count));
+					else
+						SetStatus(std::format("符合条件的歌曲有 {} 首，当前要求 {} 首不重复歌曲。", candidates.size(), count));
 					return;
 				}
 				ResetPlaylist();
@@ -16430,13 +16458,14 @@ void RequestMvFormationTool(int action) {
 	SoloUnlock::MvTools::request.store(action);
 }
 
-void RequestRandomMv(std::vector<int> songs, std::vector<int> actors, int kinds, int policy,
+void RequestRandomMv(std::vector<int> songs, std::vector<int> actors, int kinds, int policy, int partsMode,
 	int count, int interval, bool preferSongOutfit, int outfitSelectionMode, int outfitWearMode, int hairMode) {
 	std::lock_guard lock(SoloUnlock::MvTools::queueMutex);
 	SoloUnlock::MvTools::chosenSongs = std::move(songs);
 	SoloUnlock::MvTools::chosenIdols = std::move(actors);
 	SoloUnlock::MvTools::songKinds = kinds;
 	SoloUnlock::MvTools::songPolicy = policy;
+	SoloUnlock::MvTools::randomPartsMode = partsMode;
 	SoloUnlock::MvTools::requestedCount = count;
 	SoloUnlock::MvTools::requestedInterval = interval;
 	SoloUnlock::MvTools::preferSongOutfit = preferSongOutfit;
@@ -16462,9 +16491,28 @@ std::array<std::string, 3> GetMvOutfitSources() {
 	return SoloUnlock::MvTools::outfitSources;
 }
 
-std::shared_ptr<const SoloUnlock::MvTools::GroupList> GetMvPlaylistGroups(bool songs) {
-	std::lock_guard lock(SoloUnlock::MvTools::queueMutex);
-	return songs ? SoloUnlock::MvTools::songGroups : SoloUnlock::MvTools::idolGroups;
+std::shared_ptr<const SoloUnlock::MvTools::GroupList> GetMvPlaylistGroups(
+	bool songs, const std::vector<int>& selectedSongs, bool filterToPartSingers) {
+	using namespace SoloUnlock::MvTools;
+	std::lock_guard lock(queueMutex);
+	if (songs || !filterToPartSingers || !idolGroups) return songs ? songGroups : idolGroups;
+	std::unordered_set<int> allowed;
+	bool hasSelectedPartSong = false;
+	for (int song : selectedSongs) {
+		const auto found = partSingersBySong.find(song);
+		if (found == partSingersBySong.end()) continue;
+		hasSelectedPartSong = true;
+		allowed.insert(found->second.begin(), found->second.end());
+	}
+	if (!hasSelectedPartSong) return idolGroups;
+	auto filtered = std::make_shared<GroupList>();
+	for (const auto& [groupId, groupName, items] : *idolGroups) {
+		NamedEntries singers;
+		for (const auto& item : items)
+			if (allowed.contains(item.first)) singers.push_back(item);
+		if (!singers.empty()) filtered->emplace_back(groupId, groupName, std::move(singers));
+	}
+	return filtered;
 }
 
 std::string GetMvFormationToolStatus() {
