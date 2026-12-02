@@ -10789,8 +10789,7 @@ namespace
 					}
 					if (hasParts && singers.empty() && !policy) continue;
 					if (hasParts && partsMode == 1 &&
-						(static_cast<int>(singers.size()) != static_cast<int>(actorIds.size()) ||
-						 static_cast<int>(singers.size()) < seats)) {
+						static_cast<int>(singers.size()) < seats) {
 						Log(std::format("[mv-tools] skip full-parts song={} selectedActors={} supportedSelected={} seats={}",
 							id, actorIds.size(), singers.size(), seats));
 						continue;
