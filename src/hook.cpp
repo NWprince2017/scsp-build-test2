@@ -3482,6 +3482,11 @@ namespace
 		const bool randomStart = g_randomMvStartSong > 0 && mvSongId == g_randomMvStartSong &&
 			GetTickCount64() <= g_randomMvStartUntil;
 		if (randomStart) {
+			const char* configClass = cameraworkConfig ? RunwayDump::ClassNameOf(cameraworkConfig) : nullptr;
+			Log(std::format("[mv-random] MV start camera config song={} class={} ptr={}",
+				mvSongId, configClass ? configClass : "(null)", ViewDiag::ptr_str(cameraworkConfig)));
+			if (cameraworkConfig)
+				RunwayDump::ReflectDump(cameraworkConfig, 2, "random-MV-camera-config", true);
 			g_randomMvStartSong = 0;
 			vocalSeparatedMode = g_lastSoloVocalMode = g_randomMvStartMode;
 			vocalSeparatedSoloIndex = g_lastSoloVocalIndex = 0;
@@ -9773,6 +9778,11 @@ namespace
 				if (!g_randomMvForceAutoCamera.load(std::memory_order_relaxed) || !IsModernCameraOwner(owner)) return;
 				const int current = OutfitNumber(owner, "get_Mode");
 				const int normal = static_cast<int>(CameraMode::Normal);
+				static std::unordered_set<uintptr_t> traced;
+				if (traced.insert(reinterpret_cast<uintptr_t>(owner)).second)
+					Log(std::format("[mv-random] modern camera owner scene=\"{}\" class={} mode={} active=1 ptr={}",
+						g_lastMvSceneName, RunwayDump::ClassNameOf(owner) ? RunwayDump::ClassNameOf(owner) : "?",
+						current, ViewDiag::ptr_str(owner)));
 				if (current == normal) return;
 				OutfitCall(owner, "set_Mode", {reinterpret_cast<Il2CppObject*>(const_cast<int*>(&normal))});
 				int applied = OutfitNumber(owner, "get_Mode");
@@ -9786,12 +9796,8 @@ namespace
 						applied = OutfitNumber(owner, "get_Mode");
 					}
 				}
-				static int lastUnforcedMode = -1;
-				if (lastUnforcedMode != current) {
-					Log(std::format("[mv-random] forced automatic camera mode {} -> {} (owner={})",
-						current, applied, ViewDiag::ptr_str(owner)));
-					lastUnforcedMode = current;
-				}
+				Log(std::format("[mv-random] forced modern automatic camera mode {} -> {} scene=\"{}\" ptr={}",
+					current, applied, g_lastMvSceneName, ViewDiag::ptr_str(owner)));
 			}
 			void ForceRandomAutoLegacyCamera(void* owner) {
 				if (!g_randomMvForceAutoCamera.load(std::memory_order_relaxed) || !owner) return;
@@ -9810,24 +9816,28 @@ namespace
 						applied = RunwayDump::ReadInt(owner, "Mode");
 					}
 				}
-				static int lastLoggedMode = -1;
-				if (lastLoggedMode != current) {
-					Log(std::format("[mv-random] forced legacy automatic camera mode {} -> {} scene=\"{}\" owner={}",
-						current, applied, g_lastMvSceneName, ViewDiag::ptr_str(owner)));
-					lastLoggedMode = current;
-				}
+				Log(std::format("[mv-random] forced legacy automatic camera mode {} -> {} scene=\"{}\" owner={}",
+					current, applied, g_lastMvSceneName, ViewDiag::ptr_str(owner)));
 			}
 			void ModernSetMode_hook(void* self, int mode, const MethodInfo* method) {
+				const int requested = mode;
+				const bool force = g_randomMvForceAutoCamera.load(std::memory_order_relaxed) && IsModernCameraOwner(self);
 				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed) && IsModernCameraOwner(self) &&
 					mode != static_cast<int>(CameraMode::Normal)) {
 					mode = static_cast<int>(CameraMode::Normal);
 				}
 				HOOK_CAST_CALL(void, ModernSetMode)(self, mode, method);
+				if (force && requested != mode)
+					Log(std::format("[mv-random] intercepted camera mode request {} -> {} scene=\"{}\" ptr={}",
+						requested, mode, g_lastMvSceneName, ViewDiag::ptr_str(self)));
 			}
 
 			void ModernSetup_hook(void* self, bool portrait, const MethodInfo* method) {
 				HOOK_CAST_CALL(void, ModernSetup)(self, portrait, method);
 				ForceRandomAutoCamera(self);
+				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed))
+					Log(std::format("[mv-random] modern Setup finished scene=\"{}\" mode={} ptr={}",
+						g_lastMvSceneName, OutfitNumber(self, "get_Mode"), ViewDiag::ptr_str(self)));
 				modernOwner.Register(self);
 			}
 
@@ -9836,6 +9846,12 @@ namespace
 				HOOK_CAST_CALL(void, ControlUpdate)(self, method);
 				void* owner = RunwayDump::ReadPtr(self, "camerawork");
 				ForceRandomAutoCamera(owner);
+				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed) && IsModernCameraOwner(owner)) {
+					static std::unordered_set<uintptr_t> tracedControls;
+					if (tracedControls.insert(reinterpret_cast<uintptr_t>(owner)).second)
+						Log(std::format("[mv-random] camera control active scene=\"{}\" mode={} owner={}",
+							g_lastMvSceneName, OutfitNumber(owner, "get_Mode"), ViewDiag::ptr_str(owner)));
+				}
 				if (IsModernCameraOwner(owner)) modernOwner.Register(owner);
 				SplitScreen::SyncControlButtons(self, owner);
 			}
