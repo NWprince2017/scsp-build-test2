@@ -3511,11 +3511,11 @@ namespace
 					: nullptr;
 				const auto* objectClone = il2cpp_class_get_method_from_name(
 					il2cpp_class_from_name(il2cpp_get_corlib(), "System", "Object"), "MemberwiseClone", 0);
-				auto* configClass = KlassOf(cameraworkConfig);
+				auto* configClass = RunwayDump::ClassOf(cameraworkConfig);
 				auto* patternsField = configClass
 					? il2cpp_symbols_logged::il2cpp_class_get_field_from_name(configClass, "<Patterns>k__BackingField")
 					: nullptr;
-				void* elementClass = getElementClass ? getElementClass(KlassOf(cameraPatterns)) : nullptr;
+				void* elementClass = getElementClass ? getElementClass(RunwayDump::ClassOf(cameraPatterns)) : nullptr;
 				void* patternsCopy = elementClass ? il2cpp_array_new(elementClass, patternCount) : nullptr;
 				void* configCopy = objectClone && objectClone->methodPointer
 					? objectClone->Invoke<Il2CppObject*>(static_cast<Il2CppObject*>(cameraworkConfig), {}) : nullptr;
@@ -3526,7 +3526,7 @@ namespace
 					for (int i = 0; i < patternCount; ++i) {
 						const auto entry = RunwayDump::ArrayElem(patternsCopy, i, 8);
 						const int previousMode = *reinterpret_cast<const int*>(entry);
-						*reinterpret_cast<int*>(entry) = static_cast<int>(FocusFraming::CameraMode::Normal);
+						*reinterpret_cast<int*>(entry) = 0; // PRISM.CameraworkMode.Normal
 						if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
 							fprintf(cameraLog, "[mv-random] camera pattern[%d] mode %d -> %d (value=%d)\n",
 								i, previousMode, *reinterpret_cast<const int*>(entry), *reinterpret_cast<const int*>(entry + 4));
@@ -3543,7 +3543,8 @@ namespace
 				}
 				else if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
 					fprintf(cameraLog, "[mv-random] camera config clone unavailable field=%p element=%p copy=%p objectClone=%p\n",
-						patternsField, elementClass, patternsCopy, objectClone ? objectClone->methodPointer : nullptr);
+						patternsField, elementClass, patternsCopy,
+						reinterpret_cast<void*>(objectClone ? objectClone->methodPointer : 0));
 					fclose(cameraLog);
 				}
 			}
