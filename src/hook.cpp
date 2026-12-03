@@ -3483,9 +3483,19 @@ namespace
 			GetTickCount64() <= g_randomMvStartUntil;
 		if (randomStart) {
 			const char* configClass = cameraworkConfig ? RunwayDump::ClassNameOf(cameraworkConfig) : nullptr;
+			void* cameraPatterns = cameraworkConfig
+				? RunwayDump::ReadPtr(cameraworkConfig, "<Patterns>k__BackingField") : nullptr;
+			const int patternCount = cameraPatterns ? RunwayDump::ArrayLength(cameraPatterns) : 0;
 			if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
 				fprintf(cameraLog, "[mv-random] MV start camera config song=%d class=%s ptr=%p\n",
 					mvSongId, configClass ? configClass : "(null)", cameraworkConfig);
+				fprintf(cameraLog, "[mv-random] camera patterns ptr=%p count=%d\n", cameraPatterns, patternCount);
+				for (int i = 0; i < patternCount && i < 64; ++i) {
+					const auto entry = RunwayDump::ArrayElem(cameraPatterns, i, 8);
+					const int mode = *reinterpret_cast<const int*>(entry);
+					const int value = *reinterpret_cast<const int*>(entry + 4);
+					fprintf(cameraLog, "[mv-random] camera pattern[%d] mode=%d value=%d\n", i, mode, value);
+				}
 				fclose(cameraLog);
 			}
 			if (cameraworkConfig)
@@ -9805,6 +9815,9 @@ namespace
 			void ForceRandomAutoLegacyCamera(void* owner) {
 				if (!g_randomMvForceAutoCamera.load(std::memory_order_relaxed) || !owner) return;
 				const int current = RunwayDump::ReadInt(owner, "Mode");
+				// This legacy manager does not expose a Mode field on all game versions.
+				// A missing field is reported as -1; never call setters with that sentinel.
+				if (current < 0) return;
 				const int normal = static_cast<int>(CameraMode::Normal);
 				if (current == normal) return;
 				OutfitCall(owner, "set_Mode", {reinterpret_cast<Il2CppObject*>(const_cast<int*>(&normal))});
@@ -12452,6 +12465,18 @@ namespace
 			HOOK_ORIG_TYPE LegacyApply_orig;
 			void LegacyApply_hook(void* self, float time, const MethodInfo* method) {
 				FocusFraming::ForceRandomAutoLegacyCamera(self);
+				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed)) {
+					static std::unordered_set<uintptr_t> cameraOwnerDumped;
+					if (cameraOwnerDumped.insert(reinterpret_cast<uintptr_t>(self)).second) {
+						if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
+							const char* ownerClass = RunwayDump::ClassNameOf(self);
+						fprintf(cameraLog, "[mv-random] legacy camera owner class=%s ptr=%p time=%.3f\n",
+							ownerClass ? ownerClass : "(null)", self, time);
+							fclose(cameraLog);
+						}
+						RunwayDump::ReflectDump(self, 2, "random-legacy-camera-owner", true);
+					}
+				}
 				FocusFraming::RestoreLegacy(self);
 				bool reset = false;
 				if (RunwayDump::ReadInt(self, "Mode") == static_cast<int>(FocusFraming::CameraMode::Focus) &&
