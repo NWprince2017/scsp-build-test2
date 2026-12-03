@@ -3483,8 +3483,11 @@ namespace
 			GetTickCount64() <= g_randomMvStartUntil;
 		if (randomStart) {
 			const char* configClass = cameraworkConfig ? RunwayDump::ClassNameOf(cameraworkConfig) : nullptr;
-			Log(std::format("[mv-random] MV start camera config song={} class={} ptr={}",
-				mvSongId, configClass ? configClass : "(null)", ViewDiag::ptr_str(cameraworkConfig)));
+			if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
+				fprintf(cameraLog, "[mv-random] MV start camera config song=%d class=%s ptr=%p\n",
+					mvSongId, configClass ? configClass : "(null)", cameraworkConfig);
+				fclose(cameraLog);
+			}
 			if (cameraworkConfig)
 				RunwayDump::ReflectDump(cameraworkConfig, 2, "random-MV-camera-config", true);
 			g_randomMvStartSong = 0;
