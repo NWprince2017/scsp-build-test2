@@ -3477,30 +3477,14 @@ namespace
 		int selectedCharaId = -1;
 		int mvSongId = -1;
 		std::string mvScene;
+		void* effectiveCameraworkConfig = cameraworkConfig;
 		try { mvSongId = SoloUnlock::ReadSongIdFromMvStage(mvStage); } catch (...) {}
 		try { mvScene = SoloUnlock::ReadMvSceneFromMvStage(mvStage); } catch (...) {}
 		const bool randomStart = g_randomMvStartSong > 0 && mvSongId == g_randomMvStartSong &&
 			GetTickCount64() <= g_randomMvStartUntil;
 		if (randomStart) {
-			const char* configClass = cameraworkConfig ? RunwayDump::ClassNameOf(cameraworkConfig) : nullptr;
-			void* cameraPatterns = cameraworkConfig
-				? RunwayDump::ReadPtr(cameraworkConfig, "<Patterns>k__BackingField") : nullptr;
-			const int patternCount = cameraPatterns ? RunwayDump::ArrayLength(cameraPatterns) : 0;
-			if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
-				fprintf(cameraLog, "[mv-random] MV start camera config song=%d class=%s ptr=%p\n",
-					mvSongId, configClass ? configClass : "(null)", cameraworkConfig);
-				fprintf(cameraLog, "[mv-random] camera patterns ptr=%p count=%d\n", cameraPatterns, patternCount);
-				for (int i = 0; i < patternCount && i < 64; ++i) {
-					const auto entry = RunwayDump::ArrayElem(cameraPatterns, i, 8);
-					const int mode = *reinterpret_cast<const int*>(entry);
-					const int value = *reinterpret_cast<const int*>(entry + 4);
-					fprintf(cameraLog, "[mv-random] camera pattern[%d] mode=%d value=%d\n", i, mode, value);
-				}
-				fclose(cameraLog);
-			}
 			if (cameraworkConfig) {
 				auto* configClass = RunwayDump::ClassOf(cameraworkConfig);
-				RunwayDump::DumpClassFields(configClass, "random-CameraworkLoadConfig", RunwayDump::ToRuntime);
 				auto* defaultField = configClass
 					? il2cpp_symbols_logged::il2cpp_class_get_field_from_name(configClass, "Default") : nullptr;
 				using StaticGetValue = void (*)(void*, void*);
@@ -3512,23 +3496,12 @@ namespace
 					? RunwayDump::API().field_get_flags(defaultField) : 0;
 				void* defaultConfig = nullptr;
 				if (defaultField && staticGet && (defaultFlags & 0x10)) staticGet(defaultField, &defaultConfig);
-				if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
-					fprintf(cameraLog, "[mv-random] default camera config field=%p flags=%x api=%p value=%p class=%s\n",
-						defaultField, defaultFlags, reinterpret_cast<void*>(staticGet), defaultConfig,
-						defaultConfig && RunwayDump::ClassNameOf(defaultConfig) ? RunwayDump::ClassNameOf(defaultConfig) : "(null)");
-					fclose(cameraLog);
-				}
-				if (defaultConfig) {
-					RunwayDump::ReflectDump(defaultConfig, 2, "random-default-camera-config", true);
-					void* defaultPatterns = RunwayDump::ReadPtr(defaultConfig, "<Patterns>k__BackingField");
-					const int defaultCount = defaultPatterns ? RunwayDump::ArrayLength(defaultPatterns) : 0;
+				if (defaultConfig && RunwayDump::ClassNameOf(defaultConfig) &&
+					strcmp(RunwayDump::ClassNameOf(defaultConfig), "CameraworkLoadConfig") == 0) {
+					effectiveCameraworkConfig = defaultConfig;
 					if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
-						fprintf(cameraLog, "[mv-random] default camera patterns ptr=%p count=%d\n", defaultPatterns, defaultCount);
-						for (int i = 0; i < defaultCount && i < 32; ++i) {
-							const auto entry = RunwayDump::ArrayElem(defaultPatterns, i, 8);
-							fprintf(cameraLog, "[mv-random] default pattern[%d] mode=%d value=%d\n", i,
-								*reinterpret_cast<const int*>(entry), *reinterpret_cast<const int*>(entry + 4));
-						}
+						fprintf(cameraLog, "[mv-random] using game default automatic camera config %p (source=%p flags=%x)\n",
+							defaultConfig, cameraworkConfig, defaultFlags);
 						fclose(cameraLog);
 					}
 				}
@@ -3569,7 +3542,7 @@ namespace
 		if (!randomStart && g_autoLiveSoloIndexOverride >= -1) {
 			vocalSeparatedSoloIndex = g_autoLiveSoloIndexOverride;
 		}
-		HOOK_CAST_CALL(void*, LiveMVStartData_ctor)(_this, mvStage, sceneName, onStageIdols, cameraworkConfig, vocalSeparatedMode, vocalSeparatedSoloIndex, renderingDynamicRange, soundEffectMode, isSortIdols);
+		HOOK_CAST_CALL(void*, LiveMVStartData_ctor)(_this, mvStage, sceneName, onStageIdols, effectiveCameraworkConfig, vocalSeparatedMode, vocalSeparatedSoloIndex, renderingDynamicRange, soundEffectMode, isSortIdols);
 		if (selectedCharaId >= 0) {
 			try { SoloUnlock::ApplySoloIndexMap(_this, onStageIdols, vocalSeparatedSoloIndex, selectedCharaId, mvSongId); } catch (...) {}
 		}
@@ -12498,23 +12471,6 @@ namespace
 			HOOK_ORIG_TYPE LegacyApply_orig;
 			void LegacyApply_hook(void* self, float time, const MethodInfo* method) {
 				FocusFraming::ForceRandomAutoLegacyCamera(self);
-				if (g_randomMvForceAutoCamera.load(std::memory_order_relaxed)) {
-					static std::unordered_set<uintptr_t> dumpedManagers;
-					if (dumpedManagers.insert(reinterpret_cast<uintptr_t>(self)).second) {
-						void* list = RunwayDump::ReadPtr(self, "cameraworkPatterns");
-						void* items = list ? RunwayDump::ReadPtr(list, "_items") : nullptr;
-						const int count = list ? std::clamp(RunwayDump::ReadInt(list, "_size"), 0, 32) : 0;
-						if (FILE* cameraLog = fopen("solo-unlock.txt", "a")) {
-							fprintf(cameraLog, "[mv-random] legacy manager=%p patterns=%p items=%p count=%d\n",
-								self, list, items, count);
-							fclose(cameraLog);
-						}
-						for (int i = 0; items && i < count; ++i) {
-							void* item = *reinterpret_cast<void**>(RunwayDump::ArrayElem(items, i, 8));
-							RunwayDump::ReflectDump(item, 2, "random-legacy-camera-pattern", true);
-						}
-					}
-				}
 				FocusFraming::RestoreLegacy(self);
 				bool reset = false;
 				if (RunwayDump::ReadInt(self, "Mode") == static_cast<int>(FocusFraming::CameraMode::Focus) &&
