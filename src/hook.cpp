@@ -10828,13 +10828,30 @@ namespace
 					auto* master = OutfitCall(music, "get_Master");
 					const int id = OutfitNumber(master, "get_Id");
 					if (id <= 0 || !isSelected(songIds, id) || seen.contains(id)) continue;
-					const int seats = OutfitNumber(music, "get_UnitSize");
+					const int mvSeats = OutfitNumber(music, "get_UnitSize");
+					int seats = mvSeats;
 					const bool is2D = Flag(master, "get_Is2D");
 					const bool hasParts = !is2D && Flag(master, "get_IsSongParts");
 					const bool is3D = Flag(master, "get_Is3D") || !String(master, "get_MvScene").empty();
 					if (is2D ? !(kinds & 4) : hasParts ? !(kinds & 1) : !(kinds & 2)) continue;
 					if (partsMode == 1 && !hasParts) continue;
 					if (!is2D && !is3D) continue;
+					int unitMemberCount = 0;
+					if (hasParts) {
+						const int unit = OutfitNumber(master, "get_MstUnitId");
+						if (unit > 0) {
+							for (int i = 0; i < characterRows.count; ++i) {
+								auto* row = il2cpp_symbols::array_get_value(characterRows.data, i);
+								const int actor = OutfitNumber(row, "get_Id");
+								if (SupportedActor(actor) && OutfitNumber(row, "get_MstUnitId") == unit)
+									++unitMemberCount;
+							}
+							// Some song records report the generic five-slot MV size even for
+							// a smaller unit. For unit split-vocal tracks, the full chorus
+							// requirement is the number of members in that unit.
+							if (unitMemberCount > 0) seats = unitMemberCount;
+						}
+					}
 					if (seats <= 0 && !is2D) continue;
 					std::vector<int> singers;
 					for (int actor : actorIds) if (HasVoice(music, id, actor)) singers.push_back(actor);
@@ -10852,8 +10869,8 @@ namespace
 					if (hasParts && singers.empty() && !policy) continue;
 					if (hasParts && partsMode == 1 &&
 						static_cast<int>(singers.size()) < seats) {
-						Log(std::format("[mv-tools] skip full-parts song={} selectedActors={} supportedSelected={} seats={}",
-							id, actorIds.size(), singers.size(), seats));
+						Log(std::format("[mv-tools] skip full-parts song={} unit={} selectedActors={} supportedSelected={} required={} mvSeats={} unitMembers={}",
+							id, OutfitNumber(master, "get_MstUnitId"), actorIds.size(), singers.size(), seats, mvSeats, unitMemberCount));
 						continue;
 					}
 					const int playMode = hasParts ? (static_cast<int>(singers.size()) >= seats ? 1 : 2) : 0;
